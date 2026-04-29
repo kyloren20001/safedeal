@@ -1,0 +1,1904 @@
+# app/endpoints/auth.py
+from fastapi import APIRouter, Depends, status, HTTPException, Cookie, Response
+from app.dynamic import RegistrationSchema, UserOut
+from app.session import async_session
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.crud_user import get_user_by_email, create_user, get_user_by_token, clear_user_auth_token, set_user_auth_token
+from app.redis_client import redis_client
+from app.config import settings
+from app import security
+from pydantic import BaseModel, EmailStr, Field
+import structlog
+from datetime import timedelta
+import jwt
+
+from app.hawk import send_event
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+logger = structlog.get_logger("app.auth")
+
+
+async def get_db() -> AsyncSession:
+    async with async_session() as s:
+        yield s
+
+class LoginSchema(BaseModel):
+    email: EmailStr = Field(..., min_length=5, max_length=50, description="Электронная почта")
+    password: str = Field(..., min_length=5, max_length=50, description="Пароль от 5 до 50 символов")
+
+@router.post("/login")
+async def login(data: LoginSchema, response: Response, db: AsyncSession = Depends(get_db)):
+    user = await get_user_by_email(db, data.email)
+    if not user or not security.verify_password(data.password, user.hashed_password):
+        logger.warning("invalid_login", email=data.email)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    access_token, access_jti, access_exp = security.create_token(subject=str(user.id),
+                                                                 expires_seconds=int(settings.ACCESS_TOKEN_EXPIRE_SECONDS),
+                                                                 token_type="access")
+    access_ttl = int((access_exp - security._now()).total_seconds())
+    refresh_token, refresh_jti, refresh_exp = security.create_token(subject=str(user.id),
+                                                                    expires_seconds=int(settings.REFRESH_TOKEN_EXPIRE_SECONDS),
+                                                                    token_type="refresh")
+    refresh_ttl = int((refresh_exp - security._now()).total_seconds())
+    try:
+        await redis_client.setex(f"access:{access_jti}", access_ttl, str(user.id))
+        await redis_client.setex(f"refresh:{refresh_jti}", refresh_ttl, str(user.id))
+    except Exception as e:
+        logger.exception("redis_set_failed", user_id=user.id)
+        try:
+            send_event(e, context={"route": "login", "user_id": user.id})
+        except Exception:
+            logger.exception("hawk_send_failed")
+
+    # Optionally: OLD OLD OLD
+    try:
+        await set_user_auth_token(db, user.id, access_token)
+    except Exception as e:
+        logger.exception("Failed to persist auth token in DB for user %s", user.id)
+        try:
+            send_event(e, context={"route": "login", "user_id": user.id})
+        except Exception:
+            logger.exception("hawk_send_failed")
+    response.set_cookie(
+        key="access_token",
+        value=access_token,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+        max_age=access_ttl,
+        path="/",
+    )
+    
+    response.set_cookie(
+        key="refresh_token",
+        value=refresh_token,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+        max_age=refresh_ttl,
+        path="/auth/refresh",
+    )
+
+    logger.info("user_logged_in", user_id=user.id, email=user.email)
+
+    return {
+        "message": "logged_in",
+        "access_token": access_token,
+        "token_type": "bearer"
+    }
+
+# REFRESH 
+@router.post("/refresh")
+async def refresh_token(response: Response, refresh_token: str | None = Cookie(default=None)):
+    if not refresh_token:
+        raise HTTPException(status_code=401, detail="No refresh token provided")
+    try:
+        payload = security.decode_token(refresh_token)
+    except jwt.ExpiredSignatureError as e:
+        try:
+            send_event(e, context={"route": "refresh_token", "reason": "expired"})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        raise HTTPException(status_code=401, detail="Refresh token expired")
+    except jwt.InvalidTokenError as e:
+        try:
+            send_event(e, context={"route": "refresh_token", "reason": "invalid"})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Token is not a refresh token")
+
+    refresh_jti = payload.get("jti")
+    user_id = payload.get("sub")
+
+    if not refresh_jti or not user_id:
+        raise HTTPException(status_code=401, detail="Malformed refresh token")
+    stored = await redis_client.get(f"refresh:{refresh_jti}")
+    if not stored:
+        logger.warning("Refresh token not found in redis (possibly revoked or reused): jti=%s", refresh_jti)
+        raise HTTPException(status_code=401, detail="Refresh token revoked or not recognized")
+
+    # delete old refresh jti
+    try:
+        await redis_client.delete(f"refresh:{refresh_jti}")
+    except Exception as e:
+        logger.exception("Failed to delete old refresh jti from redis: %s", refresh_jti)
+        try:
+            send_event(e, context={"route": "refresh_token", "refresh_jti": refresh_jti, "user_id": user_id})
+        except Exception:
+            logger.exception("hawk_send_failed")
+    # issue new access + refresh
+    access_token, access_jti, access_exp = security.create_token(subject=str(user_id),
+                                                                 expires_seconds=int(settings.ACCESS_TOKEN_EXPIRE_SECONDS),
+                                                                 token_type="access")
+    access_ttl = int((access_exp - security._now()).total_seconds())
+
+    new_refresh_token, new_refresh_jti, new_refresh_exp = security.create_token(subject=str(user_id),
+                                                                                expires_seconds=int(settings.REFRESH_TOKEN_EXPIRE_SECONDS),
+                                                                                token_type="refresh")
+    refresh_ttl = int((new_refresh_exp - security._now()).total_seconds())
+    # store new JTIs
+    try:
+        await redis_client.setex(f"access:{access_jti}", access_ttl, str(user_id))
+        await redis_client.setex(f"refresh:{new_refresh_jti}", refresh_ttl, str(user_id))
+    except Exception as e:
+        logger.exception("Failed to store new JTIs in redis for user %s", user_id)
+        try:
+            send_event(e, context={"route": "refresh_token", "user_id": user_id})
+        except Exception:
+            logger.exception("hawk_send_failed")
+    response.set_cookie(
+        key="access_token",
+        value=access_token,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+        max_age=access_ttl,
+        path="/",
+    )
+    response.set_cookie(
+        key="refresh_token",
+        value=new_refresh_token,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+        max_age=refresh_ttl,
+        path="/auth/refresh",
+    )
+
+    logger.info("Refresh successful for user_id=%s", user_id)
+    return {"message": "refreshed"}
+
+# LOGOUT
+@router.post("/logout")
+async def logout_user(
+    response: Response,
+    access_token: str | None = Cookie(default=None),
+    refresh_token: str | None = Cookie(default=None),
+):
+    for token, kind in ((access_token, "access"), (refresh_token, "refresh")):
+        if not token:
+            continue
+        try:
+            payload = security.decode_token(token, verify_exp=False)
+            jti = payload.get("jti")
+            if jti:
+                try:
+                    await redis_client.delete(f"{kind}:{jti}")
+                except Exception as e:
+                    logger.exception("Failed to delete %s jti=%s from redis", kind, jti)
+                    try:
+                        send_event(e, context={"route": "logout", "kind": kind, "jti": jti})
+                    except Exception:
+                        logger.exception("hawk_send_failed")
+        except Exception:
+            logger.debug("Could not decode token during logout (ignoring)")
+
+    response.delete_cookie(key="access_token", path="/")
+    response.delete_cookie(key="refresh_token", path="/auth/refresh")
+
+    logger.info("Logout called")
+    return {"message": "logged_out"}
+
+# app/endpoints/debug.py
+from fastapi import APIRouter, Request, Depends, HTTPException
+from app.session import async_session
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.crud_user import get_user_by_id
+from app.endpoints.news import get_current_user  # импорт зависимости аутентификации
+
+router = APIRouter(prefix="/debug", tags=["debug"])
+
+async def get_db() -> AsyncSession:
+    async with async_session() as s:
+        yield s
+
+@router.get("/whoami")
+async def whoami(request: Request, user=Depends(get_current_user)):
+    """
+    Возвращаем компактно данные аутентифицированного пользователя.
+    Если пользователь не аутентифицирован, get_current_user бросит HTTPException(401).
+    """
+    return {
+        "id": user.id,
+        "email": user.email,
+        "is_admin": bool(user.is_admin),
+        "is_verified": bool(getattr(user, "is_verified", False))
+    }
+# app/endpoints/github_oauth.py
+import secrets
+import logging
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import RedirectResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+import httpx
+from app.session import async_session
+from app.redis_client import redis_client   # ваш redis.asyncio.Redis instance
+from app.config import settings
+from app.crud_user import get_user_by_email, create_user, get_user_by_id, set_user_auth_token
+from app import security
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+logger = logging.getLogger("app.auth.oauth")
+
+
+async def get_db() -> AsyncSession:
+    async with async_session() as s:
+        yield s
+
+
+# Step 1: redirect user to GitHub to authorize
+@router.get("/github/login")
+async def github_login(response: Response, next: str | None = None):
+    """
+    Redirects user to GitHub OAuth authorize URL.
+    Optional `next` param will be preserved and stored in Redis keyed by state.
+    """
+    state = secrets.token_urlsafe(32)
+    # store state -> next (or blank) in redis with short TTL (2 minutes)
+    try:
+        await redis_client.setex(f"oauth:github:state:{state}", 120, next or "")
+    except Exception:
+        logger.exception("Failed to write oauth state to Redis")
+        # still proceed (but CSRF protection will be weaker)
+    params = {
+        "client_id": settings.GITHUB_CLIENT_ID,
+        "redirect_uri": settings.GITHUB_OAUTH_CALLBACK,
+        "scope": getattr(settings, "GITHUB_OAUTH_SCOPE", "read:user user:email"),
+        "state": state,
+        # optional: allow_signup=false to disable prompt to create accounts
+    }
+    url = f"https://github.com/login/oauth/authorize?{urlencode(params)}"
+    return RedirectResponse(url)
+
+
+@router.get("/github/callback")
+async def github_callback(request: Request, response: Response, state: str | None = None, code: str | None = None, db: AsyncSession = Depends(get_db)):
+    """
+    Exchange code -> access_token, fetch user info, create/get local user,
+    create JWT, persist it and set cookie; finally return JSON with token.
+    """
+    if not state or not code:
+        raise HTTPException(status_code=400, detail="Missing state or code")
+
+    # validate state from redis
+    try:
+        stored = await redis_client.get(f"oauth:github:state:{state}")
+    except Exception:
+        logger.exception("Redis error when validating oauth state")
+        stored = None
+
+    if stored is None:
+        # absent OR redis error -> treat as invalid state
+        raise HTTPException(status_code=400, detail="Invalid or expired state")
+    # remove state key to avoid replay
+    try:
+        await redis_client.delete(f"oauth:github:state:{state}")
+    except Exception:
+        logger.exception("Failed to delete oauth state key")
+
+    # 1) Exchange code for access token
+    token_url = "https://github.com/login/oauth/access_token"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        headers = {"Accept": "application/json"}
+        payload = {
+            "client_id": settings.GITHUB_CLIENT_ID,
+            "client_secret": settings.GITHUB_CLIENT_SECRET,
+            "code": code,
+            "redirect_uri": settings.GITHUB_OAUTH_CALLBACK,
+            "state": state,
+        }
+        try:
+            r = await client.post(token_url, data=payload, headers=headers)
+            r.raise_for_status()
+            token_data = r.json()
+        except httpx.HTTPError:
+            logger.exception("Failed to exchange code for token at GitHub")
+            raise HTTPException(status_code=502, detail="Failed to exchange code with provider")
+
+    access_token = token_data.get("access_token")
+    if not access_token:
+        logger.error("No access_token in response: %s", token_data)
+        raise HTTPException(status_code=400, detail="Invalid code exchange response")
+
+    # 2) Fetch user profile from GitHub
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            # primary profile
+            r = await client.get("https://api.github.com/user", headers={"Authorization": f"token {access_token}", "Accept": "application/json"})
+            r.raise_for_status()
+            profile = r.json()
+            # emails (to get primary verified email if not in profile)
+            r2 = await client.get("https://api.github.com/user/emails", headers={"Authorization": f"token {access_token}", "Accept": "application/json"})
+            r2.raise_for_status()
+            emails = r2.json()
+        except httpx.HTTPError:
+            logger.exception("Failed to fetch user info from GitHub")
+            raise HTTPException(status_code=502, detail="Failed to fetch user info")
+
+    # determine email: prefer primary, verified
+    email = None
+    for e in emails:
+        if e.get("primary") and e.get("verified"):
+            email = e.get("email")
+            break
+    if not email and emails:
+        # fallback to first email
+        email = emails[0].get("email")
+
+    # fallback to login-based pseudo-email if absolutely necessary (not ideal)
+    if not email:
+        gh_login = profile.get("login")
+        email = f"{gh_login}@users.noreply.github.com" if gh_login else None
+
+    if not email:
+        raise HTTPException(status_code=400, detail="No email available from GitHub account")
+
+    # 3) find or create local user
+    user = await get_user_by_email(db, email)
+    created = False
+    if not user:
+        # create user record (fill any fields you want from profile)
+        payload = {
+            "email": email,
+            "first_name": profile.get("name") or profile.get("login"),
+            "hashed_password": None,
+        }
+        try:
+            user = await create_user(db, **payload)
+            created = True
+        except Exception:
+            logger.exception("Failed to create user from GitHub profile")
+            raise HTTPException(status_code=500, detail="Failed to create user")
+
+    # 4) Создаём внутренние JWT (наш) — access + refresh (rotate-on-use model)
+    # используем create_token чтобы получить token, jti и exp
+    access_token, access_jti, access_exp = security.create_token(
+        subject=str(user.id),
+        expires_seconds=int(settings.ACCESS_TOKEN_EXPIRE_SECONDS),
+        token_type="access",
+    )
+    refresh_token, refresh_jti, refresh_exp = security.create_token(
+        subject=str(user.id),
+        expires_seconds=int(settings.REFRESH_TOKEN_EXPIRE_SECONDS),
+        token_type="refresh",
+    )
+
+    # TTLs в секундах
+    access_ttl = int((access_exp - security._now()).total_seconds())
+    refresh_ttl = int((refresh_exp - security._now()).total_seconds())
+
+    # (опционально) удаляем старые записи по user.auth_token если были (как у вас раньше)
+    try:
+        if getattr(user, "auth_token", None):
+            await redis_client.delete(f"jwt:{user.auth_token}")
+    except Exception:
+        logger.exception("Failed to delete old auth token from Redis for user %s", user.id)
+
+    # Сохраняем новый access в БД (опционально, для совместимости)
+    try:
+        await set_user_auth_token(db, user.id, access_token)
+    except Exception:
+        logger.exception("Failed to persist new auth token in DB for user %s", user.id)
+
+    # Записываем allowlist JTIs в Redis: access:<jti> и refresh:<jti>
+    try:
+        await redis_client.setex(f"access:{access_jti}", access_ttl, str(user.id))
+        await redis_client.setex(f"refresh:{refresh_jti}", refresh_ttl, str(user.id))
+        # (опционально) сохраните старую совместимую запись jwt:<token> если нужно
+        try:
+            await redis_client.setex(f"jwt:{access_token}", access_ttl, str(user.id))
+        except Exception:
+            logger.debug("Optional jwt:<token> write failed (non-fatal)")
+    except Exception:
+        logger.exception("Failed to write token JTIs to Redis for user id=%s", user.id)
+
+    logger.info("Setting cookies for GitHub OAuth (access+refresh)")
+
+    # Устанавливаем cookies: access и refresh (refresh только на /auth/refresh)
+    response.set_cookie(
+        key="access_token",
+        value=access_token,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+        max_age=access_ttl,
+        path="/",
+    )
+    response.set_cookie(
+        key="refresh_token",
+        value=refresh_token,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+        max_age=refresh_ttl,
+        path="/auth/refresh",
+    )
+
+    logger.info("User logged in via GitHub (id=%s)", user.id)
+
+    return {
+        "message": "logged_in",
+        "access_token": access_token,
+        "token_type": "bearer",
+    }
+
+import asyncio
+import structlog
+from typing import List, Optional
+from app import security
+
+from fastapi import APIRouter, Depends, HTTPException, Cookie, status, Response
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+
+from app.session import async_session
+from app.crud_user import get_user_by_id
+from app.redis_client import redis_client    # <- use the existing variable you said not to change
+from app.models import news as news_models
+from app.tasks import send_new_news_notification
+from app.metrics import increment_news_created
+from app.hawk import send_event
+
+import jwt as pyjwt  
+
+router = APIRouter(prefix="/news", tags=["news"])
+logger = structlog.get_logger("app.news")
+
+
+
+async def get_db() -> AsyncSession:
+    async with async_session() as s:
+        yield s
+
+
+async def get_current_user(
+        access_token: str | None = Cookie(default=None),
+        db: AsyncSession = Depends(get_db)):
+
+    logger.info("get_current_user_called", has_access_cookie=bool(access_token))
+
+    if not access_token:
+        logger.warning("No access_token cookie found")
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    # decode token
+    try:
+        payload = security.decode_token(access_token)
+    except pyjwt.ExpiredSignatureError as e:
+        logger.warning("Access token expired")
+        try:
+            send_event(e, context={"route": "get_current_user", "reason": "token_expired"})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        raise HTTPException(status_code=401, detail="Access token expired")
+    except pyjwt.InvalidTokenError as e:
+        logger.warning("Invalid access token")
+        try:
+            send_event(e, context={"route": "get_current_user", "reason": "invalid_token"})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    if payload.get("type") != "access":
+        logger.warning("Token provided is not access token")
+        raise HTTPException(status_code=401, detail="Not an access token")
+
+    jti = payload.get("jti")
+    if not jti:
+        logger.warning("Access token missing jti")
+        raise HTTPException(status_code=401, detail="Invalid token payload")
+
+    redis_key = f"access:{jti}"
+    try:
+        user_id_raw = await asyncio.wait_for(redis_client.get(redis_key), timeout=1.0)
+    except asyncio.TimeoutError as e:
+        logger.exception("redis_get_timeout", key=redis_key)
+        try:
+            send_event(e, context={"route": "get_current_user", "redis_key": redis_key})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    except Exception as e:
+        logger.exception("Redis error while validating access token: %s", e)
+        try:
+            send_event(e, context={"route": "get_current_user", "redis_key": redis_key})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    if not user_id_raw:
+        logger.info("No redis entry for access jti", key=redis_key)
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    user_id = user_id_raw.decode() if isinstance(user_id_raw, (bytes, bytearray)) else str(user_id_raw)
+    logger.info(f"Resolved user_id: {user_id}")
+
+    user = await get_user_by_id(db, int(user_id))
+    if not user:
+        logger.warning(f"User not found in DB for id: {user_id}")
+        raise HTTPException(status_code=401, detail="User not found")
+
+    logger.info(f"User authenticated: {user.email} (id: {user.id})")
+    return user
+
+
+
+# --- Pydantic schemas ---
+class NewsCreate(BaseModel):
+    title: str
+    content: str
+    editable: bool = False
+
+
+class CommentCreate(BaseModel):
+    content: str
+
+
+class CommentOut(BaseModel):
+    id: int
+    news_id: int
+    author_id: int
+    author_email: Optional[str] = None
+    content: str
+    created_at: Optional[str]
+
+
+class NewsOut(BaseModel):
+    id: int
+    author_id: int
+    author_email: Optional[str] = None
+    title: str
+    content: str
+    editable: bool
+    created_at: Optional[str]
+    comments: List[CommentOut] = []
+
+
+# --- Endpoints ---
+
+@router.get("/verify-token")
+async def verify_token(access_token: str = Cookie(...)):
+    """
+    Проверяем что токен валиден и есть в Redis.
+    Отдаём тип токена и флаг существования по jti.
+    """
+    try:
+        payload = security.decode_token(access_token)
+    except Exception as e:
+        return {"valid": False, "reason": "invalid_token", "details": str(e)}
+
+    token_type = payload.get("type")
+    jti = payload.get("jti")
+    if not jti:
+        return {"valid": False, "reason": "no_jti"}
+
+    redis_key = f"{token_type}:{jti}"
+    try:
+        stored = await redis_client.get(redis_key)
+    except Exception:
+        stored = None
+
+    return {
+        "valid": bool(stored),
+        "token_type": token_type,
+        "redis_key": redis_key,
+        "user_id": stored.decode() if stored and isinstance(stored, (bytes, bytearray)) else stored
+    }
+
+@router.get("", response_model=List[NewsOut])
+async def list_news(db: AsyncSession = Depends(get_db)):
+    q = await db.execute(select(news_models.News))
+    rows = q.scalars().all()
+    
+    result: List[NewsOut] = []
+    for n in rows:
+        comments_serialized: List[CommentOut] = []
+        for c in getattr(n, "comments", []):
+            # try to fetch comment author's email
+            comment_author_email = None
+            try:
+                ca = await get_user_by_id(db, int(c.author_id))
+                comment_author_email = getattr(ca, "email", None) if ca else None
+            except Exception:
+                try:
+                    send_event(Exception, context={"route": "list_news", "comment_id": c.id, "news_id": n.id})
+                except Exception:
+                    logger.exception("hawk_send_failed")
+                comment_author_email = None
+
+            comments_serialized.append(
+                CommentOut(
+                    id=c.id,
+                    news_id=c.news_id,
+                    author_id=c.author_id,
+                    author_email=comment_author_email,
+                    content=c.content,
+                    created_at=c.created_at.isoformat() if c.created_at else None,
+                )
+            )
+
+        # fetch author email for news
+        author_email = None
+        try:
+            author = await get_user_by_id(db, int(n.author_id))
+            author_email = getattr(author, "email", None) if author else None
+        except Exception:
+            logger.exception("Failed to fetch author for news id=%s", n.id)
+            try:
+                send_event(Exception, context={"route": "list_news", "news_id": n.id})
+            except Exception:
+                logger.exception("hawk_send_failed")
+            author_email = None
+
+        result.append(
+            NewsOut(
+                id=n.id,
+                author_id=n.author_id,
+                author_email=author_email,
+                title=n.title,
+                content=n.content,
+                editable=n.editable,
+                created_at=n.created_at.isoformat() if n.created_at else None,
+                comments=comments_serialized,
+            )
+        )
+    return result
+
+
+# --- Изменённый create_news: допускаем создание только верифицированным пользователям или админам ---
+@router.post("", status_code=status.HTTP_201_CREATED, response_model=NewsOut)
+async def create_news(payload: NewsCreate, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    # Разрешаем создавать новость только верифицированным авторам или админам
+    if not (getattr(user, "is_verified", False) or getattr(user, "is_admin", False)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only verified authors or admins can create news")
+
+    n = news_models.News(
+        author_id=user.id,
+        title=payload.title,
+        content=payload.content,
+        editable=payload.editable,
+    )
+    db.add(n)
+    await db.commit()
+    await db.refresh(n)
+
+    increment_news_created()
+    logger.info("news_created", news_id=n.id, author_id=n.author_id)
+
+    send_new_news_notification.delay(n.id)
+
+    return NewsOut(
+        id=n.id,
+        author_id=n.author_id,
+        author_email=getattr(user, "email", None),
+        title=n.title,
+        content=n.content,
+        editable=n.editable,
+        created_at=n.created_at.isoformat() if n.created_at else None,
+        comments=[],
+    )
+
+# --- Новый эндпоинт: обновление (редактирование) новости ---
+@router.put("/{news_id}", response_model=NewsOut)
+async def update_news(news_id: int, payload: NewsCreate, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    q = await db.execute(select(news_models.News).where(news_models.News.id == news_id))
+    n = q.scalar_one_or_none()
+    if not n:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="News not found")
+
+    # Разрешено редактировать только владельцу новости или админу
+    if not (getattr(user, "is_admin", False) or user.id == n.author_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to edit this news")
+
+    # Обновляем поля
+    n.title = payload.title
+    n.content = payload.content
+    n.editable = payload.editable
+
+    db.add(n)
+    await db.commit()
+    await db.refresh(n)
+
+    comments_serialized: List[CommentOut] = []
+    for c in getattr(n, "comments", []):
+        comment_author_email = None
+        try:
+            ca = await get_user_by_id(db, int(c.author_id))
+            comment_author_email = getattr(ca, "email", None) if ca else None
+        except Exception:
+            logger.exception("Failed to fetch comment author for comment id=%s", c.id)
+            try:
+                send_event(Exception, context={"route": "update_news", "news_id": n.id})
+            except Exception:
+                logger.exception("hawk_send_failed")
+            comment_author_email = None
+
+        comments_serialized.append(
+            CommentOut(
+                id=c.id,
+                news_id=c.news_id,
+                author_id=c.author_id,
+                author_email=comment_author_email,
+                content=c.content,
+                created_at=c.created_at.isoformat() if c.created_at else None,
+            )
+        )
+
+    # fetch author email
+    author_email = None
+    try:
+        author = await get_user_by_id(db, int(n.author_id))
+        author_email = getattr(author, "email", None) if author else None
+    except Exception:
+        logger.exception("Failed to fetch author for news id=%s", n.id)
+        try:
+            send_event(Exception, context={"route": "update_news", "news_id": n.id})
+        except Exception:
+            logger.exception("hawk_send_failed")
+        author_email = None
+
+    return NewsOut(
+        id=n.id,
+        author_id=n.author_id,
+        author_email=author_email,
+        title=n.title,
+        content=n.content,
+        editable=n.editable,
+        created_at=n.created_at.isoformat() if n.created_at else None,
+        comments=comments_serialized,
+    )
+
+# --- Новый эндпоинт: удаление новости ---
+@router.delete("/{news_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_news(news_id: int, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    q = await db.execute(select(news_models.News).where(news_models.News.id == news_id))
+    n = q.scalar_one_or_none()
+    if not n:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="News not found")
+
+    # Разрешено удалять только владельцу новости или админу
+    if not (getattr(user, "is_admin", False) or user.id == n.author_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to delete this news")
+
+    # Удаляем запись
+    await db.delete(n)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+# --- Редактирование комментария ---
+@router.put("/{news_id}/comments/{comment_id}", response_model=CommentOut)
+async def update_comment(news_id: int, comment_id: int, payload: CommentCreate, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    # Проверка существования новости (опционально — чтобы убедиться, что комментарий относится к существующей новости)
+    qn = await db.execute(select(news_models.News).where(news_models.News.id == news_id))
+    news_item = qn.scalar_one_or_none()
+    if not news_item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="News not found")
+
+    qc = await db.execute(select(news_models.Comment).where(news_models.Comment.id == comment_id, news_models.Comment.news_id == news_id))
+    comment = qc.scalar_one_or_none()
+    if not comment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+
+    # Разрешено редактировать только автору комментария или админу
+    if not (getattr(user, "is_admin", False) or user.id == comment.author_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to edit this comment")
+
+    comment.content = payload.content
+    db.add(comment)
+    await db.commit()
+    await db.refresh(comment)
+
+    # fetch author email for the comment
+    author_email = None
+    try:
+        ca = await get_user_by_id(db, int(comment.author_id))
+        author_email = getattr(ca, "email", None) if ca else None
+    except Exception:
+        logger.exception("Failed to fetch comment author for comment id=%s", comment.id)
+        author_email = None
+
+    return CommentOut(
+        id=comment.id,
+        news_id=comment.news_id,
+        author_id=comment.author_id,
+        author_email=author_email,
+        content=comment.content,
+        created_at=comment.created_at.isoformat() if comment.created_at else None,
+    )
+
+# --- Удаление комментария ---
+@router.delete("/{news_id}/comments/{comment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_comment(news_id: int, comment_id: int, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    # Проверка существования новости (опционально)
+    qn = await db.execute(select(news_models.News).where(news_models.News.id == news_id))
+    news_item = qn.scalar_one_or_none()
+    if not news_item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="News not found")
+
+    qc = await db.execute(select(news_models.Comment).where(news_models.Comment.id == comment_id, news_models.Comment.news_id == news_id))
+    comment = qc.scalar_one_or_none()
+    if not comment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+
+    # Разрешено удалять только автору комментария или админу
+    if not (getattr(user, "is_admin", False) or user.id == comment.author_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to delete this comment")
+
+    await db.delete(comment)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+
+@router.get("/{news_id}", response_model=NewsOut)
+async def get_news(news_id: int, db: AsyncSession = Depends(get_db)):
+    q = await db.execute(select(news_models.News).where(news_models.News.id == news_id))
+    n = q.scalar_one_or_none()
+    if not n:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="News not found")
+
+    comments_serialized: List[CommentOut] = []
+    for c in getattr(n, "comments", []):
+        comment_author_email = None
+        try:
+            ca = await get_user_by_id(db, int(c.author_id))
+            comment_author_email = getattr(ca, "email", None) if ca else None
+        except Exception:
+            logger.exception("Failed to fetch comment author for comment id=%s", c.id)
+            comment_author_email = None
+
+        comments_serialized.append(
+            CommentOut(
+                id=c.id,
+                news_id=c.news_id,
+                author_id=c.author_id,
+                author_email=comment_author_email,
+                content=c.content,
+                created_at=c.created_at.isoformat() if c.created_at else None,
+            )
+        )
+
+    # fetch author email
+    author_email = None
+    try:
+        author = await get_user_by_id(db, int(n.author_id))
+        author_email = getattr(author, "email", None) if author else None
+    except Exception:
+        logger.exception("Failed to fetch author for news id=%s", n.id)
+        author_email = None
+
+    return NewsOut(
+        id=n.id,
+        author_id=n.author_id,
+        author_email=author_email,
+        title=n.title,
+        content=n.content,
+        editable=n.editable,
+        created_at=n.created_at.isoformat() if n.created_at else None,
+        comments=comments_serialized,
+    )
+
+
+@router.post("/{news_id}/comments", status_code=status.HTTP_201_CREATED, response_model=CommentOut)
+async def create_comment(news_id: int, payload: CommentCreate, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    q = await db.execute(select(news_models.News).where(news_models.News.id == news_id))
+    news_item = q.scalar_one_or_none()
+    if not news_item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="News not found")
+
+    comment = news_models.Comment(news_id=news_id, author_id=user.id, content=payload.content)
+    db.add(comment)
+    await db.commit()
+    await db.refresh(comment)
+
+    # Use current user's email (we have `user` from dependency)
+    author_email = getattr(user, "email", None)
+
+    return CommentOut(
+        id=comment.id,
+        news_id=comment.news_id,
+        author_id=comment.author_id,
+        author_email=author_email,
+        content=comment.content,
+        created_at=comment.created_at.isoformat() if comment.created_at else None,
+    )
+# app/endpoints/register.py
+from fastapi import APIRouter, Depends, status, HTTPException, Response
+from app.dynamic import RegistrationSchema, UserOut
+from app.session import async_session
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.crud_user import get_user_by_email, create_user
+from app.config import settings
+from app import security
+from pydantic import BaseModel, EmailStr
+from app.metrics import increment_user_registered
+import structlog
+
+# <- импорт для отправки ошибок в Hawk
+from app.hawk import send_event
+
+router = APIRouter(prefix="/register", tags=["register"])
+logger = structlog.get_logger("app.register")
+
+
+async def get_db() -> AsyncSession:
+    async with async_session() as s:
+        yield s
+
+@router.post("", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+async def register(data: RegistrationSchema, db: AsyncSession = Depends(get_db)):
+    payload = data.dict()
+    email = payload.get("email")
+    if not email:
+        raise HTTPException(status_code=400, detail="email required")
+    existing = await get_user_by_email(db, email)
+    if existing:
+        logger.warning("register_existing_email", email=email)
+        raise HTTPException(status_code=400, detail="User already exists")
+    try:
+        user = await create_user(db, **payload)
+    except Exception as e:
+        logger.exception("Error creating user")
+        try:
+            send_event(e, context={"route": "/register", "email": email})
+        except Exception:
+            logger.exception("hawk_send_failed_in_register")
+        raise HTTPException(status_code=500, detail="Could not create user")
+    increment_user_registered()
+    logger.info("user_created", user_id=user.id, email=user.email)
+    return user
+# app/models/news.py
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, ForeignKey, func
+from sqlalchemy.orm import relationship
+from app.base import Base
+
+class News(Base):
+    __tablename__ = "news"
+
+    id = Column(Integer, primary_key=True, index=True)
+    # link to users.id
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(255), nullable=False)
+    content = Column(Text, nullable=False)
+    editable = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    # optional relationship (safe if you don't import User here)
+    comments = relationship("Comment", back_populates="news", cascade="all, delete-orphan", lazy="selectin")
+
+
+class Comment(Base):
+    __tablename__ = "comments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    news_id = Column(Integer, ForeignKey("news.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    news = relationship("News", back_populates="comments", lazy="joined")
+# app/models/user.py
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, func
+from app.base import Base
+from app.security import EncryptedString
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), unique=True, index=True, nullable=True)
+    first_name = Column(EncryptedString(255), nullable=True)
+    last_name = Column(EncryptedString(255), nullable=True)
+    phone_number = Column(EncryptedString(255), nullable=True)
+    position = Column(EncryptedString(255), nullable=True)
+    company = Column(EncryptedString(255), nullable=True)
+    hashed_password = Column(String(255), nullable=True)
+    is_admin = Column(Boolean, default=False)
+    is_verified = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    auth_token = Column(String(255), nullable=True)
+
+    # Дополнительные поля можно добавить путем наследования или расширения модели:
+    # class ExtendedUser(User):
+    #     __tablename__ = "extended_users"
+    #     favorite_color = Column(String(64), nullable=True)
+#app/base.py
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+from app.models import user 
+# app/celery_app.py
+from celery import Celery
+from celery.schedules import crontab
+from app.config import settings
+
+celery_app = Celery(
+    "app",
+    broker=settings.REDIS_URL,
+    backend=settings.REDIS_URL,
+    include=["app.tasks"],
+)
+
+celery_app.conf.update(
+    task_serializer="json",
+    accept_content=["json"],
+    result_serializer="json",
+    timezone="Europe/Moscow",
+    enable_utc=True,
+)
+
+celery_app.conf.beat_schedule = {
+    "send-weekly-digest": {
+        "task": "app.tasks.send_weekly_digest",
+        "schedule": crontab(hour=9, minute=0, day_of_week="monday"),
+    },
+}
+
+# безопасный импорт задач
+try:
+    import app.tasks  # noqa: F401
+except Exception as e:
+    print(f"[WARN] import app.tasks failed: {e}")
+#app/config.py
+import os
+import re
+from typing import Dict, Any, Annotated
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import EmailStr, StringConstraints, field_validator
+
+LOGIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SPECIAL_RE = re.compile(r"[^\w]")
+
+LoginStr = Annotated[
+    str,
+    StringConstraints(
+        min_length=3,
+        max_length=32,
+        strip_whitespace=True,
+    ),
+]
+
+PasswordStr = Annotated[
+    str,
+    StringConstraints(
+        min_length=8,
+    ),
+]
+
+class Settings(BaseSettings):
+    DB_HOST: str
+    DB_PORT: int
+    DB_NAME: str
+    DB_USER: str
+    REDIS_HOST: str
+    REDIS_PORT: int
+    VITE_API_BASE: str
+    HAWK_PROJECT_TOKEN: str
+    HAWK_PROJECT_NAME: str
+    PROJECT_NAME: str = "PASZI_lab_4"
+    DB_PASSWORD: str
+    SECRET_KEY: str
+    ALGORITHM: str
+    JWT_ALGORITHM: str
+    FERNET_KEY: str
+    ACCESS_TOKEN_EXPIRE_SECONDS: int
+    REFRESH_TOKEN_EXPIRE_SECONDS: int
+    SECURE_COOKIES: bool
+    REDIS_URL: str = 'redis://localhost:6379/0'
+    GITHUB_CLIENT_ID: str
+    GITHUB_CLIENT_SECRET: str
+    GITHUB_OAUTH_CALLBACK: str
+    GITHUB_OAUTH_SCOPE: str
+    REGISTRATION_FIELDS: Dict[str, Any] = {
+        "email": (LoginStr, True, ...),
+        "password": (PasswordStr, True, ...),
+        # "email": (EmailStr, True, ...),  # если нужно email — добавь
+    }
+
+    @field_validator("email", check_fields=False)
+    @classmethod
+    def validate_login(cls, v: str) -> str:
+        if not LOGIN_RE.fullmatch(v):
+            raise ValueError("email: только латиница, цифры и символы . _ -")
+        return v
+
+    @field_validator("password", check_fields=False)
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        missing = []
+        if not any(c.islower() for c in v):
+            missing.append("1 строчную букву (a-z)")
+        if not any(c.isupper() for c in v):
+            missing.append("1 заглавную букву (A-Z)")
+        if not any(c.isdigit() for c in v):
+            missing.append("1 цифру (0-9)")
+        if not SPECIAL_RE.search(v):
+            missing.append("1 спецсимвол (например: !@#$%^&*)")
+
+        if missing:
+            raise ValueError("password: слишком слабый, добавьте " + ", ".join(missing))
+
+        return v
+    
+    @property
+    def DATABASE_URL(self) -> str:
+        return (
+            f"postgresql+asyncpg://{self.DB_USER}:{self.DB_PASSWORD}@"
+            f"{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+        )
+    model_config = SettingsConfigDict(
+    env_file=os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", ".env")
+        )
+    )     
+
+
+settings = Settings()
+
+
+def get_db_url():
+    return (
+        f"postgresql+asyncpg://{settings.DB_USER}:{settings.DB_PASSWORD}@"
+        f"{settings.DB_HOST}:{settings.DB_PORT}/{settings.DB_NAME}"
+    )
+
+def get_auth_data():
+    return {"secret_key": settings.SECRET_KEY, "algorithm": settings.ALGORITHM}
+#app/crud_user.py
+from typing import Optional
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from app.models.user import User
+from app.session import async_session
+from app.security import hash_password, verify_password
+from sqlalchemy.ext.asyncio import AsyncSession
+
+async def get_user_by_email(session: AsyncSession, email: str):
+    q = select(User).where(User.email == email)
+    res = await session.execute(q)
+    return res.scalars().first()
+
+async def create_user(session: AsyncSession, **kwargs):
+    # kwargs expected to contain 'password' or 'hashed_password'
+    raw_password = kwargs.pop("password", None)
+    if raw_password:
+        kwargs["hashed_password"] = hash_password(raw_password)
+    user = User(**kwargs)
+    session.add(user)
+    try:
+        await session.commit()
+        await session.refresh(user)
+        return user
+    except IntegrityError:
+        await session.rollback()
+        raise
+
+async def set_user_auth_token(session: AsyncSession, user_id: int, token: str) -> Optional[User]:
+    q = select(User).where(User.id == user_id)
+    res = await session.execute(q)
+    user = res.scalars().first()
+    if not user:
+        return None
+
+    user.auth_token = token
+    try:
+        await session.commit()
+        await session.refresh(user)
+        return user
+    except Exception:
+        await session.rollback()
+        raise
+
+async def clear_user_auth_token(session: AsyncSession, user_id: int) -> Optional[User]:
+    q = select(User).where(User.id == user_id)
+    res = await session.execute(q)
+    user = res.scalars().first()
+    if not user:
+        return None
+    user.auth_token = None
+    try:
+        await session.commit()
+        await session.refresh(user)
+        return user
+    except Exception:
+        await session.rollback()
+        raise
+async def get_user_by_token(session: AsyncSession, token: str) -> Optional[User]:
+    q = select(User).where(User.auth_token == token)
+    res = await session.execute(q)
+    return res.scalars().first()
+async def get_user_by_id(session: AsyncSession, user_id: int) -> Optional[User]:
+    q = select(User).where(User.id == user_id)
+    res = await session.execute(q)
+    return res.scalars().first()
+#app/dynamic.py
+from pydantic import create_model, BaseModel, EmailStr, Field
+from app.config import settings
+from typing import Any, Dict
+
+def build_registration_schema():
+    fields = {}
+    for name, (typ, required, default) in settings.REGISTRATION_FIELDS.items():
+        pyd_type = typ
+        if name == "email":
+            pyd_type = EmailStr
+        if required:
+            fields[name] = (pyd_type, default)
+        else:
+            fields[name] = (pyd_type, default)
+    model = create_model("RegistrationSchema", **fields)
+    return model
+
+RegistrationSchema = build_registration_schema()
+
+class UserOut(BaseModel):
+    id: int
+    email: EmailStr
+    first_name: str | None = None
+    last_name: str | None = None
+
+    class Config:
+        orm_mode = True
+# app/hawk.py
+import os
+import sys
+import logging
+import structlog
+import threading
+from typing import Optional, Callable, Any, Dict
+
+logger = structlog.get_logger("app.hawk")
+
+# внешний settings или os.env
+try:
+    from app.config import settings
+except Exception:
+    settings = None
+
+
+_hawk_client = None  # singleton
+
+
+def _get_env(name: str, default=None):
+    if settings and hasattr(settings, name):
+        return getattr(settings, name)
+    return os.environ.get(name, default)
+
+
+def _default_before_send(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    ctx = event.get("context") or {}
+    # простое маскирование популярных полей
+    for k in ("password", "token", "authorization", "Authorization", "secret"):
+        if k in ctx:
+            ctx[k] = "<redacted>"
+    event["context"] = ctx
+    return event
+
+
+def get_hawk():
+    """Возвращает singleton hawk клиент или None."""
+    return _hawk_client
+
+
+def send_event(exc_or_message, context: dict = None, user: dict = None):
+    """Удобный обёрток для ручной отправки из приложений."""
+    hawk = get_hawk()
+    if not hawk:
+        logger.debug("hawk_not_initialized_send_ignored")
+        return
+    try:
+        if user:
+            hawk.send(exc_or_message, context or {}, user)
+        else:
+            hawk.send(exc_or_message, context or {})
+    except Exception:
+        logger.exception("hawk_send_failed")
+
+
+def init_hawk(
+    app=None,
+    *,
+    before_send: Optional[Callable[[dict], dict]] = None,
+    register_logging: bool = True,
+    register_celery: bool = True,
+    register_excepthook: bool = True,
+):
+    global _hawk_client
+
+    token = _get_env("HAWK_PROJECT_TOKEN")
+    if not token:
+        logger.info("hawk_disabled_no_token")
+        return None
+
+    try:
+        from hawk_python_sdk import Hawk
+    except Exception as exc:
+        logger.exception("hawk_import_failed", exc=str(exc))
+        return None
+
+    hawk_kwargs = {}
+    collector = _get_env("HAWK_COLLECTOR_ENDPOINT")
+    release = _get_env("HAWK_RELEASE")
+    if collector:
+        hawk_kwargs["collector_endpoint"] = collector
+    if release:
+        hawk_kwargs["release"] = release
+
+    # before_send: merge с дефолтом
+    use_before_send = before_send or _default_before_send
+    if use_before_send:
+        hawk_kwargs["before_send"] = use_before_send
+
+    try:
+        # Hawk может принимать строку token или dict {'token':..., ...}
+        if hawk_kwargs:
+            _hawk_client = Hawk({"token": token, **hawk_kwargs})
+        else:
+            _hawk_client = Hawk(token)
+    except Exception as exc:
+        logger.exception("hawk_init_failed", exc=str(exc))
+        _hawk_client = None
+        return None
+    if app is not None:
+        try:
+            @app.middleware("http")
+            async def hawk_middleware(request, call_next):
+                try:
+                    return await call_next(request)
+                except Exception as exc:
+                    try:
+                        ctx = {
+                            "path": str(request.url.path),
+                            "method": request.method,
+                            "query": dict(request.query_params),
+                        }
+                        send_event(exc, context=ctx)
+                    except Exception:
+                        logger.exception("hawk_send_in_middleware_failed")
+                    raise
+            logger.info("hawk_http_middleware_registered", project=_get_env("HAWK_PROJECT_NAME"))
+        except Exception:
+            logger.exception("hawk_register_middleware_failed")
+
+        # тестовый маршрут для ручной проверки
+        try:
+            @app.get("/hawk-test")
+            async def _hawk_test():
+                try:
+                    send_event(ValueError("hawk test event from /hawk-test"), context={"route": "/hawk-test"})
+                    return {"ok": True}
+                except Exception as exc:
+                    logger.exception("hawk_test_send_failed")
+                    return {"ok": False, "error": str(exc)}
+        except Exception:
+            pass
+
+    if register_logging:
+        class HawkLoggingHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord):
+                try:
+                    if record.levelno < logging.ERROR:
+                        return
+                    if record.exc_info:
+                        exc = record.exc_info[1]
+                        send_event(exc, context={"logger": record.name, "msg": record.getMessage()})
+                    else:
+                        send_event(record.getMessage(), context={"logger": record.name})
+                except Exception:
+                    try:
+                        logger.exception("hawk_logging_handler_failed")
+                    except Exception:
+                        pass
+
+        try:
+            root_logger = logging.getLogger()
+            handler = HawkLoggingHandler()
+            handler.setLevel(logging.ERROR)
+            root_logger.addHandler(handler)
+            logger.info("hawk_logging_handler_registered")
+        except Exception:
+            logger.exception("hawk_register_logging_failed")
+
+    if register_celery:
+        try:
+            from celery import signals
+
+            @signals.task_failure.connect
+            def _on_task_failure(sender=None, task_id=None, exception=None, args=None, kwargs=None, traceback=None, einfo=None, **kw):
+                try:
+                    ctx = {
+                        "task": str(sender.name) if sender else None,
+                        "task_id": task_id,
+                        "args": args,
+                        "kwargs": kwargs,
+                    }
+                    send_event(exception or "celery task failure", context=ctx)
+                except Exception:
+                    logger.exception("hawk_celery_send_failed")
+
+            logger.info("hawk_celery_signals_registered")
+        except Exception:
+
+            logger.debug("celery_not_available_for_hawk")
+    if register_excepthook:
+        try:
+            orig_excepthook = sys.excepthook
+
+            def _sys_excepthook(exc_type, exc_value, tb):
+                try:
+                    send_event(exc_value, context={"exc_type": str(exc_type)})
+                except Exception:
+                    logger.exception("hawk_sys_excepthook_send_failed")
+                finally:
+                    orig_excepthook(exc_type, exc_value, tb)
+
+            sys.excepthook = _sys_excepthook
+
+            # Python 3.8+ имеет threading.excepthook
+            if hasattr(threading, "excepthook"):
+                orig_threading_excepthook = threading.excepthook
+
+                def _threading_excepthook(args):
+                    try:
+                        send_event(args.exc_value, context={"thread": str(args.thread.name)})
+                    except Exception:
+                        logger.exception("hawk_threading_excepthook_send_failed")
+                    finally:
+                        orig_threading_excepthook(args)
+
+                threading.excepthook = _threading_excepthook
+
+            logger.info("hawk_excepthooks_registered")
+        except Exception:
+            logger.exception("hawk_register_excepthooks_failed")
+
+    logger.info("hawk_initialized", project=_get_env("HAWK_PROJECT_NAME"))
+    return _hawk_client
+# app/logger.py
+import logging
+import sys
+import structlog
+from pythonjsonlogger import jsonlogger
+
+def configure_logging(level: str = "INFO"):
+    """
+    Настройка логирования:
+    - stdout -> JSON (python-json-logger) для совместимости с Logstash/ELK
+    - structlog processors для структурных сообщений
+    - перехват логов uvicorn/asyncio
+    """
+    log_level = getattr(logging, level.upper(), logging.INFO)
+
+    # ---------------------------------------------------
+    # 1) root logger (stdout в JSON)
+    # ---------------------------------------------------
+    root = logging.getLogger()
+    root.setLevel(log_level)
+    # удаляем старые хендлеры, если были
+    for h in list(root.handlers):
+        root.removeHandler(h)
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    # jsonlogger: сохраняет поля как JSON (timestamp, levelname, name, message, ...)
+    formatter = jsonlogger.JsonFormatter(
+        '%(asctime)s %(levelname)s %(name)s %(message)s'
+    )
+    stream_handler.setFormatter(formatter)
+    root.addHandler(stream_handler)
+
+    # По желанию — снизить логирование библиотек
+    logging.getLogger("asyncio").setLevel(logging.WARNING)
+    logging.getLogger("sqlalchemy").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+
+    # ---------------------------------------------------
+    # 2) structlog
+    # ---------------------------------------------------
+    structlog.configure(
+        processors=[
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso"),
+            structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        context_class=dict,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=True,
+    )
+
+    formatter = structlog.stdlib.ProcessorFormatter(
+        processor=structlog.processors.JSONRenderer(),
+        foreign_pre_chain=[
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso"),
+        ],
+    )
+    for h in root.handlers:
+        h.setFormatter(formatter)
+# app/main.py
+import os
+import asyncio
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from app.endpoints import auth as auth_router
+from app.endpoints import news as news_router
+from app.endpoints import github_oauth as github_router
+from app.endpoints import debug as debug_router
+from app.endpoints import register as register_router
+from app.config import settings
+from fastapi.middleware.cors import CORSMiddleware
+from prometheus_fastapi_instrumentator import Instrumentator
+from app.logger import configure_logging
+from app.middleware import LoggingMiddleware
+from app.metrics import metrics_to_json_file
+from app.hawk import init_hawk
+import structlog
+
+# Настройка логирования (удалили локальную реализацию)
+configure_logging(level=os.getenv("LOG_LEVEL", "INFO"))
+log = structlog.get_logger("app.main")
+
+app = FastAPI(title=settings.PROJECT_NAME)
+
+# подключаем routers
+app.include_router(auth_router.router)
+app.include_router(news_router.router)
+app.include_router(github_router.router)
+app.include_router(debug_router.router)
+app.include_router(register_router.router)
+
+# логирующий middleware (каждый запрос)
+app.add_middleware(LoggingMiddleware)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Prometheus instrumentator (exposes /metrics)
+instrumentator = Instrumentator()
+instrumentator.instrument(app).expose(app, endpoint="/metrics")
+
+# start dumper (метрики в JSON файл)
+metrics_to_json_file(path="./app_metrics.json")
+
+# init hawk (если HAWK_PROJECT_TOKEN задан)
+hawk = init_hawk(app)
+
+# global exception handler: логируем ошибки в JSON и возвращаем 500
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    # логируем структурно
+    log = structlog.get_logger("app.exception")
+    log.exception("unhandled_exception", path=str(request.url.path), method=request.method)
+    # Hawk middleware / hawkcatcher должен тоже перехватить исключение, но логим здесь дополнительно
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal Server Error"}
+    )
+
+
+async def _periodic_metrics_dump(path: str, interval: float = 10.0):
+    while True:
+        try:
+            metrics_to_json_file(path)
+        except Exception as e:
+            log.exception("metrics_dump_failed", error=str(e))
+        await asyncio.sleep(interval)
+
+@app.on_event("startup")
+async def startup_tasks():
+    asyncio.create_task(_periodic_metrics_dump("./app_metrics.json", interval=10.0))
+# app/metrics.py — вариант 1: использовать DEFAULT registry
+import json, time
+from pathlib import Path
+from prometheus_client import Counter, generate_latest, REGISTRY
+
+NEWS_CREATED = Counter('weblab_news_created_total', 'Total number of news created')
+USERS_REGISTERED = Counter('weblab_users_registered_total', 'Total number of registered users')
+NOTIFS_SENT = Counter('weblab_notifications_sent_total', 'Total notifications sent')
+
+def increment_news_created(n=1):
+    NEWS_CREATED.inc(n)
+
+def increment_user_registered(n=1):
+    USERS_REGISTERED.inc(n)
+
+def increment_notifs_sent(n=1):
+    NOTIFS_SENT.inc(n)
+
+def prometheus_metrics_bytes() -> bytes:
+    # если нужно получить прометей-формат вручную
+    return generate_latest(REGISTRY)
+
+def metrics_to_json_file(path: str = "metrics_dump.json"):
+    data = {}
+    for metric in REGISTRY.collect():
+        samples = []
+        for s in metric.samples:
+            samples.append({
+                "name": s.name,
+                "labels": s.labels,
+                "value": float(s.value),
+                "scrape_timestamp": s.timestamp if getattr(s, "timestamp", None) else None
+            })
+        data[metric.name] = {
+            "documentation": metric.documentation,
+            "type": metric.type,
+            "samples": samples
+        }
+    out = {"generated_at": int(time.time()), "metrics": data}
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+# app/middleware.py
+import time
+import uuid
+from starlette.middleware.base import BaseHTTPMiddleware
+from fastapi import Request
+import structlog
+from prometheus_client import Counter, Histogram
+
+REQUEST_COUNT = Counter('http_requests_total', 'Total HTTP requests', ['method','path','status'])
+REQUEST_LATENCY = Histogram('http_request_latency_seconds', 'Request latency seconds', ['method','path'])
+
+logger = structlog.get_logger("app.middleware")
+
+class LoggingMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        request_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
+        method = request.method
+        path = request.url.path
+        start = time.time()
+
+        # добавим контекст в structlog для данного запроса
+        bound_logger = logger.bind(request_id=request_id, remote_addr=request.client.host if request.client else None)
+
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        except Exception as exc:
+            # логируем исключение (structlog добавит stacktrace благодаря processors)
+            bound_logger.exception("unhandled_exception", method=method, path=path, exc=exc)
+            raise
+        finally:
+            latency = time.time() - start
+            status = locals().get("status", 500)
+            REQUEST_COUNT.labels(method=method, path=path, status=str(status)).inc()
+            REQUEST_LATENCY.labels(method=method, path=path).observe(latency)
+            bound_logger.info(
+                "http_request",
+                method=method,
+                path=path,
+                status=status,
+                latency_ms=int(latency * 1000),
+            )
+#app/redis_client.py
+import redis.asyncio as redis
+from app.config import settings
+
+redis_client = redis.from_url(
+    settings.REDIS_URL,
+    decode_responses=True,
+)
+# app/security.py
+from passlib.context import CryptContext
+from datetime import datetime, timedelta
+import jwt
+from app.config import settings
+from typing import Dict, Any, Tuple
+from sqlalchemy.types import TypeDecorator, String
+from cryptography.fernet import Fernet, InvalidToken
+import hashlib
+import asyncio
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+import uuid
+
+# Используем argon2 
+pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
+
+def _normalize_password(password: Any) -> str:
+    if hasattr(password, "get_secret_value"):
+        try:
+            password = password.get_secret_value()
+        except Exception:
+            password = str(password)
+    if not isinstance(password, str):
+        password = str(password)
+    b = password.encode("utf-8", errors="ignore")
+    if len(b) > 72:
+        return hashlib.sha256(b).hexdigest()
+    return password
+
+def hash_password(password: Any) -> str:
+    password = _normalize_password(password)
+    return pwd_context.hash(password)
+
+def verify_password(plain: Any, hashed: str) -> bool:
+    plain = _normalize_password(plain)
+    return pwd_context.verify(plain, hashed)
+
+
+# --- JWT helpers: create_token (generic), create_access_token (compat), decode_token, helpers ---
+def _now() -> datetime:
+    return datetime.now()
+
+def create_token(subject: str, expires_seconds: int, token_type: str = "access") -> Tuple[str, str, datetime]:
+    """
+    Возвращает (token_str, jti, expire_datetime)
+    payload: sub, exp, jti, type
+    """
+    jti = str(uuid.uuid4())
+    exp = _now() + timedelta(seconds=int(expires_seconds))
+    payload = {
+        "sub": str(subject),
+        "exp": int(exp.timestamp()),
+        "jti": jti,
+        "type": token_type
+    }
+    token = jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return token, jti, exp
+
+# совместимость: ранее использовали create_access_token(subject, expires_delta minutes)
+def create_access_token(subject: str, expires_delta: int = None) -> str:
+    expires_seconds = expires_delta if expires_delta is not None else int(settings.ACCESS_TOKEN_EXPIRE_SECONDS)
+    token, jti, exp = create_token(subject, expires_seconds, token_type="access")
+    return token
+
+def create_refresh_token(subject: str, expires_seconds: int | None = None) -> Tuple[str, str, datetime]:
+    expires_seconds = int(expires_seconds if expires_seconds is not None else settings.REFRESH_TOKEN_EXPIRE_SECONDS)
+    return create_token(subject, expires_seconds, token_type="refresh")
+
+def decode_token(token: str, verify_exp: bool = True) -> Dict:
+    options = {"verify_exp": verify_exp}
+    return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.JWT_ALGORITHM], options=options)
+
+def get_payload_jti(payload: Dict) -> str | None:
+    return payload.get("jti")
+
+def get_payload_sub(payload: Dict) -> str | None:
+    return payload.get("sub")
+
+
+# Fernet / EncryptedString (оставил как было)
+key = settings.FERNET_KEY
+cipher = Fernet(key)
+
+class EncryptedString(TypeDecorator):
+    impl = String
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None:
+            return cipher.encrypt(value.encode()).decode()
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is not None:
+            return cipher.decrypt(value.encode()).decode()
+        return value
+#app/session.py
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+from sqlalchemy.orm import sessionmaker
+from app.config import settings
+
+engine = create_async_engine(settings.DATABASE_URL, future=True, echo=False)
+async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+# app/tasks.py
+import logging
+from datetime import datetime, timedelta
+from app.celery_app import celery_app
+from app.session import async_session
+from app.models.news import News
+from app.models.user import User
+from sqlalchemy import select
+
+logger = logging.getLogger(__name__)
+
+@celery_app.task(name="app.tasks.send_new_news_notification")
+def send_new_news_notification(news_id: int):
+    """Отправляем моковые уведомления о новой новости"""
+    import asyncio
+    asyncio.run(_send_new_news_notification_async(news_id))
+
+
+async def _send_new_news_notification_async(news_id: int):
+    async with async_session() as session:
+        news = await session.get(News, news_id)
+        if not news:
+            logger.warning(f"Новость id={news_id} не найдена")
+            return
+
+        users = (await session.execute(select(User))).scalars().all()
+        for u in users:
+            logger.info(f"[MOCK EMAIL] -> {u.email}: Новая новость — '{news.title}'")
+
+
+@celery_app.task(name="app.tasks.send_weekly_digest")
+def send_weekly_digest():
+    """Еженедельный дайджест (мок)"""
+    import asyncio
+    asyncio.run(_send_weekly_digest_async())
+
+
+async def _send_weekly_digest_async():
+    async with async_session() as session:
+        one_week_ago = datetime.utcnow() - timedelta(days=7)
+        news_list = (await session.execute(select(News).where(News.created_at >= one_week_ago))).scalars().all()
+
+        if not news_list:
+            logger.info("[MOCK EMAIL] За неделю нет новостей, рассылка пропущена.")
+            return
+
+        titles = "\n".join(f"- {n.title}" for n in news_list)
+        users = (await session.execute(select(User))).scalars().all()
+
+        for u in users:
+            logger.info(f"[MOCK EMAIL] -> {u.email}: Еженедельный дайджест:\n{titles}")
+#app/env.example
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=mydb
+DB_USER=myuser
+DB_PASSWORD=mypassword
+REDIS_HOST=localhost
+REDIS_PORT=6379
+SECRET_KEY=zc4kwkprdsNZasRl87cU0UC8qVXRj4np859PU9dJw2nL9TrVsRhD1EO21G6WWDiLYzSDfC4CgNYbpGXCh2
+ALGORITHM=HS256
+JWT_ALGORITHM=HS256
+FERNET_KEY=htXJgchP5Lr8YNmjVnK4AF3nZQHXs_4cvNbF8_acKbE=
+ACCESS_TOKEN_EXPIRE_SECONDS=3600
+REFRESH_TOKEN_EXPIRE_SECONDS=2592000
+REDIS_URL=redis://localhost:6379/0
+SECURE_COOKIES=0
+GITHUB_CLIENT_ID=Ov23lid44088NAw6mefK 
+GITHUB_CLIENT_SECRET=1da2bf1e9c8e83dbbbeeb3fd1d6de74b97d7f3a1
+GITHUB_OAUTH_CALLBACK=http://localhost:8000/auth/github/callback
+GITHUB_OAUTH_SCOPE=read:user user:email
+VITE_API_BASE=http://127.0.0.1:8000
+HAWK_PROJECT_TOKEN=eyJpbnRlZ3JhdGlvbklkIjoiMWI2YzViOTItM2VkOC00MDcwLTk5YmUtYzMyYjU5ZWU3MzNjIiwic2VjcmV0IjoiZmFmZDFhODEtYjE5ZS00ZGNkLTk3YjAtNTVhZDZkMGVlZTY3In0=
+HAWK_PROJECT_NAME=blockchain-safedeal

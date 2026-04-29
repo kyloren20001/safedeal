@@ -1,0 +1,92 @@
+version: "3.8"
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: weblab_postgres
+    env_file:
+      - .env
+    environment:
+      # Official Postgres env vars — taken from .env
+      POSTGRES_DB: "${DB_NAME}"
+      POSTGRES_USER: "${DB_USER}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${DB_PORT}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME} -h 0.0.0.0"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+
+  redis:
+    image: redis:7-alpine
+    container_name: weblab_redis
+    ports:
+      - "${REDIS_PORT}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: weblab_backend
+    env_file:
+      - .env
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      # Добавляем явный URL, который приложение может прочитать
+      REDIS_URL: "redis://redis:6379/0"
+    depends_on:
+      - db
+      - redis
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    restart: unless-stopped
+
+
+
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: weblab_frontend
+    ports:
+      - "5173:5173"
+    environment:
+      # чтобы file-watch работал стабильно на Windows/macOS
+      - CHOKIDAR_USEPOLLING=true
+      - WATCHPACK_POLLING=true
+      # ВАЖНО: оставляем пустым, чтобы axios ходил на same-origin,
+      # а Vite proxy уже прокинет на backend
+      - VITE_API_BASE=
+    volumes:
+      - ./frontend:/app
+      # чтобы node_modules из контейнера не затирались bind-mount'ом
+      - /app/node_modules
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+
+
+volumes:
+  pgdata:
+  redisdata:

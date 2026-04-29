@@ -1,0 +1,312 @@
+#docker compose.yml (тут можешь поменять только фронт - остальное нормально работает.)
+version: "3.8"
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: weblab_postgres
+    env_file:
+      - .env
+    environment:
+      # Official Postgres env vars — taken from .env
+      POSTGRES_DB: "${DB_NAME}"
+      POSTGRES_USER: "${DB_USER}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${DB_PORT}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME} -h 0.0.0.0"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+
+  redis:
+    image: redis:7-alpine
+    container_name: weblab_redis
+    ports:
+      - "${REDIS_PORT}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: weblab_backend
+    env_file:
+      - .env
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      # Добавляем явный URL, который приложение может прочитать
+      REDIS_URL: "redis://redis:6379/0"
+    depends_on:
+      - db
+      - redis
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    restart: unless-stopped
+
+
+
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: weblab_frontend
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_BASE=http://host.docker.internal:8000   # или http://backend:8000, в зависимости от того как фронт делает запросы
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+
+volumes:
+  pgdata:
+  redisdata:
+
+
+# frontend/Dockerfile (prod: build -> serve static files, no nginx)
+FROM node:18-alpine AS builder
+WORKDIR /app
+
+# only copy package files first to leverage layer cache
+COPY package*.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build
+
+# runtime image: small node image with `serve`
+FROM node:18-alpine AS runner
+WORKDIR /app
+# lightweight static server
+RUN npm i -g serve
+
+COPY --from=builder /app/dist /app/dist
+
+#index.html
+# Если нужно, можно подставить VITE_API_BASE через env_file/docker-compose
+EXPOSE 5173
+CMD ["serve", "-s", "/app/dist", "-l", "5173"]
+
+<!-- index.html (put at project root, next to package.json) -->
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <title>weblab2-6 frontend</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- Vite entry -->
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+package.json
+{
+  "name": "weblab2-7-logging",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.5.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.14.1"
+  },
+  "devDependencies": {
+  "@vitejs/plugin-react": "^5.1.1",  
+  "vite": "^5.3.0"
+}
+}
+
+#vite.config.mjs
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    host: '127.0.0.1',
+    port: 5173,
+    proxy: {
+      '/auth': { target: 'http://127.0.0.1:8000', changeOrigin: true, secure: false },
+      '/news': { target: 'http://127.0.0.1:8000', changeOrigin: true, secure: false },
+      '/register': { target: 'http://127.0.0.1:8000', changeOrigin: true, secure: false },
+      '/login': { target: 'http://127.0.0.1:8000', changeOrigin: true, secure: false },
+      '/debug': { target: 'http://127.0.0.1:8000', changeOrigin: true, secure: false },
+      '/metrics': { target: 'http://127.0.0.1:8000', changeOrigin: true, secure: false },
+    }
+  }
+})
+
+#src/main.jsx
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { BrowserRouter } from 'react-router-dom'
+import App from './App'
+import './index.css'
+
+createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <BrowserRouter>
+      <App />
+    </BrowserRouter>
+  </React.StrictMode>
+)
+
+#src/App.jsx
+import React, { useEffect, useState } from 'react'
+import { Routes, Route } from 'react-router-dom'
+import Home from './pages/Home'
+import NewsPage from './pages/NewsPage'
+import Login from './pages/Login'
+import CreateNews from './pages/CreateNews'
+import Header from './components/Header'
+import { whoami } from './api/auth'
+import Register from './pages/Register'
+
+export default function App() {
+  const [user, setUser] = useState(null)
+  const [loadingUser, setLoadingUser] = useState(true)
+
+    useEffect(() => {
+    async function load() {
+      try {
+        const data = await whoami()
+        const userObj = data?.id ? data : data?.user_resolved ? data.user_resolved : null;
+        if (userObj && userObj.id) setUser(userObj)
+        else setUser(null)
+      } catch (e) {
+        setUser(null)
+      } finally {
+        setLoadingUser(false)
+      }
+    }
+    load()
+  }, [])
+
+
+  if (loadingUser) {
+    return <div className="container">Loading...</div>
+  }
+
+  return (
+    <div>
+      <Header user={user} setUser={setUser} />
+      <main className="container">
+        <Routes>
+          <Route path="/" element={<Home />} />
+          <Route path="/news/:id" element={<NewsPage user={user} />} />
+          <Route path="/login" element={<Login setUser={setUser} />} />
+          <Route path="/create" element={<CreateNews user={user} />} />
+          <Route path="/register" element={<Register />} />
+        </Routes>
+      </main>
+    </div>
+  )
+}
+
+api.js
+import axios from 'axios';
+
+const API_BASE = import.meta.env.VITE_API_BASE || '';
+
+const api = axios.create({
+  baseURL: API_BASE, // если за прокси — пустая строка
+  withCredentials: true, // обязательно для отправки httponly cookie
+});
+
+export default api;
+
+
+auth.js
+import api from './api';
+
+export async function login(email, password) {
+  // server sets httponly cookies; response also contains access_token in body
+  const res = await api.post('/auth/login', { email, password });
+  // res.data.access_token may be present, but httponly cookie will be set by server
+  return res.data;
+}
+
+export async function logout() {
+  const res = await api.post('/auth/logout');
+  return res.data;
+}
+
+export async function whoami() {
+  // useful to get user info & roles (server debug/whoami expects cookie)
+  const res = await api.get('/debug/whoami');
+  return res.data;
+}
+
+
+comments.js
+import api from './api';
+
+export async function postComment(newsId, content) {
+  const res = await api.post(`/news/${newsId}/comments`, { content });
+  return res.data;
+}
+
+export async function updateComment(newsId, commentId, content) {
+  const res = await api.put(`/news/${newsId}/comments/${commentId}`, { content });
+  return res.data;
+}
+
+export async function deleteComment(newsId, commentId) {
+  return api.delete(`/news/${newsId}/comments/${commentId}`);
+}
+
+news.js
+import api from './api';
+
+export async function fetchNews() {
+  const res = await api.get('/news');
+  return res.data;
+}
+
+export async function fetchNewsById(id) {
+  const res = await api.get(`/news/${id}`);
+  return res.data;
+}
+
+export async function createNews(payload) {
+  const res = await api.post('/news', payload);
+  return res.data;
+}
+
+export async function updateNews(id, payload) {
+  const res = await api.put(`/news/${id}`, payload);
+  return res.data;
+}
+
+export async function deleteNews(id) {
+  const res = await api.delete(`/news/${id}`);
+  return res;
+}
