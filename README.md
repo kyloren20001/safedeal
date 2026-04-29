@@ -109,7 +109,7 @@ pip install -r requirements.txt
 
   
 
->В каталоге `/backend` проекта создайте файл `.env` (или отредактируйте существующий) и заполните все переменные: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `SECRET_KEY`, `FERNET_KEY`, `ACCESS_TOKEN_EXPIRE_SECONDS`, `REDIS_URL`, `SECURE_COOKIES` и т.д. Пример:
+>В корневом каталоге проекта создайте файл `.env` (или отредактируйте существующий) и заполните все переменные: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `SECRET_KEY`, `FERNET_KEY`, `ACCESS_TOKEN_EXPIRE_SECONDS`, `REDIS_URL`, `SECURE_COOKIES` и т.д. Пример:
 
 
 ```env

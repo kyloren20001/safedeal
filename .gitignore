@@ -9,6 +9,7 @@ app/scripts/code.py
 __pycache__/
 node_modules
 dist
+.venv/
 .env.local
 .DS_Store
 .vscode
