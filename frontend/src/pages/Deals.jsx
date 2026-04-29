@@ -3,6 +3,7 @@ import { createDeal, fundDeal, listDeals, refundDeal, releaseDeal } from "../api
 
 export default function Deals() {
   const [deals, setDeals] = useState([]);
+  const [error, setError] = useState("");
   const [form, setForm] = useState({
     seller_id: "",
     title: "",
@@ -14,9 +15,11 @@ export default function Deals() {
   async function loadDeals() {
     try {
       const data = await listDeals();
-      setDeals(data || []);
+      setDeals(Array.isArray(data) ? data : []);
+      setError("");
     } catch (e) {
       setDeals([]);
+      setError("Не удалось загрузить сделки. Проверь, что ты вошел в аккаунт.");
     }
   }
 
@@ -37,9 +40,11 @@ export default function Deals() {
       });
       setForm({ seller_id: "", title: "", description: "", amount: "", deadline: "" });
       loadDeals();
+      setError("");
     } catch (e2) {
       console.error(e2);
       alert("Не удалось создать сделку");
+      setError("Ошибка создания сделки. Проверь данные формы и авторизацию.");
     }
   }
 
@@ -52,6 +57,7 @@ export default function Deals() {
   return (
     <div>
       <h1>SafeDeal Escrow</h1>
+      {error && <p style={{ color: "crimson" }}>{error}</p>}
       <form onSubmit={onCreate} style={{ display: "grid", gap: 8, maxWidth: 520 }}>
         <input
           placeholder="seller_id"

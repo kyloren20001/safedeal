@@ -5,13 +5,16 @@ export default function Wallet() {
   const [address, setAddress] = useState("");
   const [wallets, setWallets] = useState([]);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
   async function loadWallets() {
     try {
       const data = await myWallets();
-      setWallets(data || []);
+      setWallets(Array.isArray(data) ? data : []);
+      setError("");
     } catch (e) {
       setWallets([]);
+      setError("Не удалось загрузить кошельки. Проверь, что ты вошел в аккаунт.");
     }
   }
 
@@ -41,9 +44,11 @@ export default function Wallet() {
       await walletVerify(walletAddress, signature, chainId);
       await loadWallets();
       alert("Кошелек привязан");
+      setError("");
     } catch (e) {
       console.error(e);
       alert("Не удалось привязать кошелек");
+      setError("Ошибка привязки. Проверь авторизацию и сеть MetaMask.");
     } finally {
       setBusy(false);
     }
@@ -53,6 +58,7 @@ export default function Wallet() {
     <div>
       <h1>Wallet</h1>
       <p>Подключи MetaMask и подпиши challenge для привязки адреса к аккаунту.</p>
+      {error && <p style={{ color: "crimson" }}>{error}</p>}
       <button onClick={connectAndLink} disabled={busy}>
         {busy ? "Подключение..." : "Connect Wallet"}
       </button>

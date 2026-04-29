@@ -47,6 +47,8 @@ export default function App() {
           <Route path="/register" element={<Register />} />
           <Route path="/wallet" element={<Wallet />} />
           <Route path="/deals" element={<Deals />} />
+          <Route path="/safedeal" element={<Deals />} />
+          <Route path="/safeDeal" element={<Deals />} />
         </Routes>
       </main>
     </div>

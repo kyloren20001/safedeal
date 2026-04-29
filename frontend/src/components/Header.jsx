@@ -24,7 +24,7 @@ export default function Header({ user, setUser }) {
       >
         {/* ЛЕВАЯ ЧАСТЬ */}
         <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-          <Link to="/"><strong>weblab2-6</strong></Link>
+          <Link to="/"><strong>SafeDeal</strong></Link>
           <Link to="/">Главная</Link>
           {(user?.is_verified || user?.is_admin) && <Link to="/create">Создать новость</Link>}
           {user && <Link to="/wallet">Wallet</Link>}

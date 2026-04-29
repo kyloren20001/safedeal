@@ -3,9 +3,9 @@ import json, time
 from pathlib import Path
 from prometheus_client import Counter, generate_latest, REGISTRY
 
-NEWS_CREATED = Counter('weblab_news_created_total', 'Total number of news created')
-USERS_REGISTERED = Counter('weblab_users_registered_total', 'Total number of registered users')
-NOTIFS_SENT = Counter('weblab_notifications_sent_total', 'Total notifications sent')
+NEWS_CREATED = Counter('safedeal_news_created_total', 'Total number of news created')
+USERS_REGISTERED = Counter('safedeal_users_registered_total', 'Total number of registered users')
+NOTIFS_SENT = Counter('safedeal_notifications_sent_total', 'Total notifications sent')
 
 def increment_news_created(n=1):
     NEWS_CREATED.inc(n)

@@ -3,7 +3,7 @@ version: "3.8"
 services:
   db:
     image: postgres:15-alpine
-    container_name: weblab_postgres
+    container_name: safedeal_postgres
     env_file:
       - .env
     environment:
@@ -25,7 +25,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: weblab_redis
+    container_name: safedeal_redis
     ports:
       - "${REDIS_PORT}:6379"
     volumes:
@@ -41,7 +41,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: weblab_backend
+    container_name: safedeal_backend
     env_file:
       - .env
     environment:
@@ -67,7 +67,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    container_name: weblab_frontend
+    container_name: safedeal_frontend
     ports:
       - "5173:5173"
     environment:
