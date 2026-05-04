@@ -54,6 +54,73 @@ else:
 
 PY
 
+echo "Postgres is ready — checking alembic migration state"
+set +e
+python - <<'PY'
+import os
+import sys
+import asyncio
+from logging import getLogger
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.config import Settings
+
+logger = getLogger(__name__)
+settings = Settings()
+DATABASE_URL = settings.DATABASE_URL
+if not DATABASE_URL:
+    print("DATABASE_URL is not configured", file=sys.stderr)
+    sys.exit(4)
+
+async def check_revision():
+    engine = create_async_engine(DATABASE_URL)
+    async with engine.connect() as conn:
+        result = await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
+        if result.scalar() is None:
+            return 0
+
+        result = await conn.execute(text('SELECT version_num FROM alembic_version'))
+        version = result.scalar()
+        versions_dir = '/app/alembic/versions'
+        try:
+            known = {os.path.splitext(f)[0] for f in os.listdir(versions_dir) if f.endswith('.py')}
+        except FileNotFoundError:
+            print(f'Migration directory not found: {versions_dir}', file=sys.stderr)
+            return 4
+
+        if version in known:
+            return 0
+
+        result = await conn.execute(text("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name != 'alembic_version'"))
+        other_tables = result.scalar() or 0
+        if other_tables == 0:
+            print(f"Unknown alembic version {version!r} in an otherwise empty database. Will stamp head.")
+            return 3
+        print(f"Unknown alembic version {version!r} and existing schema detected; cannot migrate automatically.")
+        return 4
+
+asyncio.run(check_revision())
+PY
+status=$?
+set -e
+if [ "$status" -eq 3 ]; then
+  echo "Detected stale alembic version record; stamping database to current head"
+  if command -v alembic >/dev/null 2>&1; then
+    alembic -c /app/alembic.ini stamp head || {
+      echo "Alembic stamp failed"
+      exit 1
+    }
+  else
+    python -m alembic -c /app/alembic.ini stamp head || {
+      echo "Alembic (python -m) stamp failed"
+      exit 1
+    }
+elif [ "$status" -eq 4 ]; then
+  echo "Alembic revision mismatch cannot be resolved automatically" >&2
+  exit 1
+fi
+
 echo "Postgres is ready — running alembic migrations"
 # use alembic from PATH; if alembic not in /usr/local/bin, use `python -m alembic`
 if command -v alembic >/dev/null 2>&1; then
