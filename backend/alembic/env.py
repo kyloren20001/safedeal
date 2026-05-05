@@ -19,7 +19,8 @@ from app.base import Base
 # импорт моделей, чтобы SQLAlchemy их зарегистрировал
 import app.models.user
 import app.models.news
-
+import app.models.wallet
+import app.models.deal
 # Alembic Config object
 config = context.config
 

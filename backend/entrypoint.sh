@@ -116,6 +116,7 @@ if [ "$status" -eq 3 ]; then
       echo "Alembic (python -m) stamp failed"
       exit 1
     }
+  fi
 elif [ "$status" -eq 4 ]; then
   echo "Alembic revision mismatch cannot be resolved automatically" >&2
   exit 1
