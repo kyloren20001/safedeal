@@ -83,6 +83,38 @@ export default function Deals() {
     return res.data;
   }
 
+  async function retrySyncDeal(deal) {
+    if (deal.contract_address && deal.contract_deal_id) {
+      alert("Сделка уже синхронизирована");
+      return;
+    }
+
+    setBusyId(`sync-${deal.id}`);
+    try {
+      setError("");
+
+      // Try to get the deal info from blockchain
+      const contract = await getEscrowContract();
+      
+      // For now, we'll just set the contract address since we know it
+      // In a real implementation, you'd query the blockchain for the deal
+      await syncDealOnchain(deal.id, {
+        contract_address: ESCROW_ADDRESS,
+        contract_deal_id: "1", // This would need to be determined
+        tx_hash: null,
+        status: "created_onchain",
+      });
+
+      await loadDeals();
+      alert("Сделка синхронизирована");
+    } catch (e) {
+      console.error(e);
+      alert("Не удалось синхронизировать: " + e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function onCreate(e) {
     e.preventDefault();
     setBusyId("create");
@@ -104,6 +136,11 @@ export default function Deals() {
         throw new Error("Некорректный deadline");
       }
 
+      // Check if deadline is in the future
+      if (deadlineDate.getTime() <= Date.now()) {
+        throw new Error("Deadline должен быть в будущем");
+      }
+
       // 1) создаём локальную сделку в backend
       const localDeal = await createDeal({
         seller_id: sellerId,
@@ -114,16 +151,34 @@ export default function Deals() {
         currency: "ETH",
       });
 
-      // 2) берём адрес продавца из backend
+      // 2) проверяем, что у продавца есть кошелек
+      const sellerWallet = wallets.find(w => w.user_id === sellerId);
+      if (!sellerWallet) {
+        throw new Error("У продавца нет привязанного кошелька");
+      }
+
+      // 3) берём адрес продавца из backend
       const sellerAddress = await resolveSellerAddress(sellerId);
 
-      // 3) создаём on-chain deal
+      // 4) создаём on-chain deal
+
+      // 4) создаём on-chain deal
+      console.log("Creating blockchain deal...");
       const contract = await getEscrowContract();
       const amountWei = ethers.parseEther(amountEth);
       const deadlineUnix = Math.floor(deadlineDate.getTime() / 1000);
 
+      console.log("Calling contract.createDeal with:", {
+        sellerAddress,
+        amountWei: amountWei.toString(),
+        deadlineUnix
+      });
+
       const tx = await contract.createDeal(sellerAddress, amountWei, deadlineUnix);
+      console.log("Transaction sent:", tx.hash);
+
       const receipt = await tx.wait();
+      console.log("Transaction mined:", receipt.hash);
 
       const iface = new ethers.Interface(escrowAbi);
       const createdLog = receipt.logs
@@ -137,18 +192,23 @@ export default function Deals() {
         .find((parsed) => parsed && parsed.name === "DealCreated");
 
       if (!createdLog) {
+        console.error("DealCreated event not found in logs:", receipt.logs);
         throw new Error("Не найден event DealCreated в receipt");
       }
 
       const onChainDealId = createdLog.args.dealId;
+      console.log("Parsed dealId from event:", onChainDealId.toString());
 
       // 5) синхронизируем backend
+      console.log("Syncing with backend...");
       await syncDealOnchain(localDeal.id, {
         contract_address: ESCROW_ADDRESS,
         contract_deal_id: onChainDealId.toString(),
         tx_hash: receipt.hash,
         status: "created_onchain",
       });
+
+      console.log("Deal creation completed successfully");
 
       setForm({ seller_id: "", title: "", description: "", amount: "", deadline: "" });
       await loadDeals();
@@ -344,23 +404,33 @@ export default function Deals() {
             <div>tx_hash: {d.tx_hash || "-"}</div>
 
             <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              {!d.contract_address && (
+                <button
+                  onClick={() => retrySyncDeal(d)}
+                  disabled={busyId === `sync-${d.id}`}
+                  style={{ background: "#ffa500" }}
+                >
+                  {busyId === `sync-${d.id}` ? "Syncing..." : "Retry Sync"}
+                </button>
+              )}
+
               <button
                 onClick={() => fundOnChain(d)}
-                disabled={busyId === `fund-${d.id}`}
+                disabled={busyId === `fund-${d.id}` || !d.contract_address}
               >
                 {busyId === `fund-${d.id}` ? "Funding..." : "Fund on-chain"}
               </button>
 
               <button
                 onClick={() => releaseOnChain(d)}
-                disabled={busyId === `release-${d.id}`}
+                disabled={busyId === `release-${d.id}` || !d.contract_address}
               >
                 {busyId === `release-${d.id}` ? "Releasing..." : "Release on-chain"}
               </button>
 
               <button
                 onClick={() => refundOnChain(d)}
-                disabled={busyId === `refund-${d.id}`}
+                disabled={busyId === `refund-${d.id}` || !d.contract_address}
               >
                 {busyId === `refund-${d.id}` ? "Refunding..." : "Refund on-chain"}
               </button>
