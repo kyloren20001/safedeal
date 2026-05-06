@@ -1,3 +1,4 @@
+#app/deals.py
 import json
 from datetime import datetime
 
@@ -26,6 +27,12 @@ class DealActionIn(BaseModel):
     tx_hash: str | None = None
     contract_deal_id: str | None = None
     contract_address: str | None = None
+
+class DealSyncOnchainIn(BaseModel):
+    contract_address: str | None = None
+    contract_deal_id: str | None = None
+    tx_hash: str | None = None
+    status: str | None = None
 
 
 def _serialize_deal(d: Deal):
@@ -167,3 +174,29 @@ async def deal_events(deal_id: int, user=Depends(get_current_user), db: AsyncSes
         }
         for r in rows
     ]
+@router.post("/{deal_id}/sync-onchain")
+async def sync_onchain(
+    deal_id: int,
+    payload: DealSyncOnchainIn,
+    user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    deal = (await db.execute(select(Deal).where(Deal.id == deal_id))).scalars().first()
+    if not deal:
+        raise HTTPException(status_code=404, detail="deal_not_found")
+    if user.id != deal.buyer_id:
+        raise HTTPException(status_code=403, detail="only_buyer_can_sync")
+
+    if payload.contract_address:
+        deal.contract_address = payload.contract_address
+    if payload.contract_deal_id:
+        deal.contract_deal_id = payload.contract_deal_id
+    if payload.tx_hash:
+        deal.tx_hash = payload.tx_hash
+    if payload.status:
+        deal.status = payload.status
+
+    await _append_event(db, deal.id, "DealSyncedOnchain", payload.tx_hash, payload.model_dump())
+    await db.commit()
+    await db.refresh(deal)
+    return _serialize_deal(deal)

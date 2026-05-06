@@ -1,9 +1,15 @@
-import React, { useEffect, useState } from "react";
-import { createDeal, fundDeal, listDeals, refundDeal, releaseDeal } from "../api/deals";
+import React, { useEffect, useMemo, useState } from "react";
+import { ethers } from "ethers";
+import api from "../api/api";
+import { createDeal, listDeals, refundDeal, releaseDeal, fundDeal } from "../api/deals";
+import escrowAbi from "../contracts/SafeDealEscrow.json";
 
+const ESCROW_ADDRESS = import.meta.env.VITE_ESCROW_CONTRACT_ADDRESS || "";
+const EXPECTED_CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID || 31337);
 export default function Deals() {
   const [deals, setDeals] = useState([]);
   const [error, setError] = useState("");
+  const [busyId, setBusyId] = useState(null);
   const [form, setForm] = useState({
     seller_id: "",
     title: "",
@@ -11,6 +17,10 @@ export default function Deals() {
     amount: "",
     deadline: "",
   });
+
+  const contractReady = useMemo(() => {
+    return Boolean(ESCROW_ADDRESS && Array.isArray(escrowAbi) && escrowAbi.length > 0);
+  }, []);
 
   async function loadDeals() {
     try {
@@ -27,38 +37,255 @@ export default function Deals() {
     loadDeals();
   }, []);
 
+  async function ensureMetaMaskAndChain() {
+    if (!window.ethereum) {
+      throw new Error("MetaMask не установлен");
+    }
+
+    const provider = new ethers.BrowserProvider(window.ethereum);
+    const network = await provider.getNetwork();
+    const chainId = Number(network.chainId);
+
+    if (EXPECTED_CHAIN_ID && chainId !== EXPECTED_CHAIN_ID) {
+      throw new Error(`Неверная сеть MetaMask. Ожидался chainId=${EXPECTED_CHAIN_ID}, сейчас ${chainId}`);
+    }
+
+    const signer = await provider.getSigner();
+    const account = await signer.getAddress();
+
+    return { provider, signer, account };
+  }
+
+  async function getEscrowContract() {
+    const { signer } = await ensureMetaMaskAndChain();
+
+    if (!ESCROW_ADDRESS) {
+      throw new Error("VITE_ESCROW_ADDRESS не задан");
+    }
+
+    if (!contractReady) {
+      throw new Error("ABI контракта не найден или пустой");
+    }
+
+    return new ethers.Contract(ESCROW_ADDRESS, escrowAbi, signer);
+  }
+
+  async function resolveSellerAddress(sellerId) {
+    const res = await api.get(`/wallet/${sellerId}/primary`);
+    if (!res.data?.address) {
+      throw new Error("Не удалось получить адрес кошелька продавца");
+    }
+    return res.data.address;
+  }
+
+  async function syncDealOnchain(dealId, payload) {
+    const res = await api.post(`/deals/${dealId}/sync-onchain`, payload);
+    return res.data;
+  }
+
   async function onCreate(e) {
     e.preventDefault();
+    setBusyId("create");
+
     try {
-      await createDeal({
-        seller_id: Number(form.seller_id),
+      setError("");
+
+      const sellerId = Number(form.seller_id);
+      const amountEth = String(form.amount).trim();
+      const deadlineDate = new Date(form.deadline);
+
+      if (!Number.isFinite(sellerId) || sellerId <= 0) {
+        throw new Error("seller_id должен быть положительным числом");
+      }
+      if (!amountEth || Number(amountEth) <= 0) {
+        throw new Error("amount должен быть больше 0");
+      }
+      if (Number.isNaN(deadlineDate.getTime())) {
+        throw new Error("Некорректный deadline");
+      }
+
+      // 1) создаём локальную сделку в backend
+      const localDeal = await createDeal({
+        seller_id: sellerId,
         title: form.title,
         description: form.description,
-        amount: Number(form.amount),
-        deadline: new Date(form.deadline).toISOString(),
+        amount: Number(amountEth),
+        deadline: deadlineDate.toISOString(),
         currency: "ETH",
       });
+
+      // 2) берём адрес продавца из backend
+      const sellerAddress = await resolveSellerAddress(sellerId);
+
+      // 3) создаём on-chain deal
+      const contract = await getEscrowContract();
+      const amountWei = ethers.parseEther(amountEth);
+      const deadlineUnix = Math.floor(deadlineDate.getTime() / 1000);
+
+      const tx = await contract.createDeal(sellerAddress, amountWei, deadlineUnix);
+      const receipt = await tx.wait();
+
+      const iface = new ethers.Interface(escrowAbi);
+      const createdLog = receipt.logs
+        .map((log) => {
+          try {
+            return iface.parseLog(log);
+          } catch {
+            return null;
+          }
+        })
+        .find((parsed) => parsed && parsed.name === "DealCreated");
+
+      if (!createdLog) {
+        throw new Error("Не найден event DealCreated в receipt");
+      }
+
+      const onChainDealId = createdLog.args.dealId;
+
+      // 5) синхронизируем backend
+      await syncDealOnchain(localDeal.id, {
+        contract_address: ESCROW_ADDRESS,
+        contract_deal_id: onChainDealId.toString(),
+        tx_hash: receipt.hash,
+        status: "created_onchain",
+      });
+
       setForm({ seller_id: "", title: "", description: "", amount: "", deadline: "" });
-      loadDeals();
-      setError("");
+      await loadDeals();
     } catch (e2) {
       console.error(e2);
-      alert("Не удалось создать сделку");
-      setError("Ошибка создания сделки. Проверь данные формы и авторизацию.");
+      setError(e2?.message || "Не удалось создать сделку");
+      alert(e2?.message || "Не удалось создать сделку");
+    } finally {
+      setBusyId(null);
     }
   }
 
-  async function withTxAction(action, id) {
-    const txHash = prompt("Вставь tx hash из MetaMask (можно пусто):") || undefined;
-    await action(id, { tx_hash: txHash });
+  async function fundOnChain(deal) {
+    setBusyId(`fund-${deal.id}`);
+    try {
+      setError("");
+
+      if (!deal.contract_deal_id) {
+        throw new Error("У сделки нет contract_deal_id");
+      }
+
+      const contract = await getEscrowContract();
+      const tx = await contract.fundDeal(BigInt(deal.contract_deal_id), {
+        value: ethers.parseEther(String(deal.amount)),
+      });
+      const receipt = await tx.wait();
+
+      await syncDealOnchain(deal.id, {
+        contract_address: ESCROW_ADDRESS || deal.contract_address,
+        contract_deal_id: deal.contract_deal_id,
+        tx_hash: receipt.hash,
+        status: "funded",
+      });
+
+      await loadDeals();
+    } catch (e) {
+      console.error(e);
+      setError(e?.message || "Не удалось выполнить fund");
+      alert(e?.message || "Не удалось выполнить fund");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function releaseOnChain(deal) {
+    setBusyId(`release-${deal.id}`);
+    try {
+      setError("");
+
+      if (!deal.contract_deal_id) {
+        throw new Error("У сделки нет contract_deal_id");
+      }
+
+      const contract = await getEscrowContract();
+      const tx = await contract.releaseFunds(BigInt(deal.contract_deal_id));
+      const receipt = await tx.wait();
+
+      await syncDealOnchain(deal.id, {
+        contract_address: ESCROW_ADDRESS || deal.contract_address,
+        contract_deal_id: deal.contract_deal_id,
+        tx_hash: receipt.hash,
+        status: "completed",
+      });
+
+      await loadDeals();
+    } catch (e) {
+      console.error(e);
+      setError(e?.message || "Не удалось выполнить release");
+      alert(e?.message || "Не удалось выполнить release");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function refundOnChain(deal) {
+    setBusyId(`refund-${deal.id}`);
+    try {
+      setError("");
+
+      if (!deal.contract_deal_id) {
+        throw new Error("У сделки нет contract_deal_id");
+      }
+
+      const contract = await getEscrowContract();
+      const tx = await contract.refundFunds(BigInt(deal.contract_deal_id));
+      const receipt = await tx.wait();
+
+      await syncDealOnchain(deal.id, {
+        contract_address: ESCROW_ADDRESS || deal.contract_address,
+        contract_deal_id: deal.contract_deal_id,
+        tx_hash: receipt.hash,
+        status: "refunded",
+      });
+
+      await loadDeals();
+    } catch (e) {
+      console.error(e);
+      setError(e?.message || "Не удалось выполнить refund");
+      alert(e?.message || "Не удалось выполнить refund");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  // Старые backend-only действия оставляю как fallback.
+  // Если on-chain логика уже отлажена, можно удалить эти кнопки и оставить только contract actions.
+  async function backendFundFallback(id) {
+    const txHash = prompt("Вставь tx hash из MetaMask (если уже есть):") || undefined;
+    await fundDeal(id, { tx_hash: txHash });
+    await loadDeals();
+  }
+
+  async function backendReleaseFallback(id) {
+    const txHash = prompt("Вставь tx hash из MetaMask (если уже есть):") || undefined;
+    await releaseDeal(id, { tx_hash: txHash });
+    await loadDeals();
+  }
+
+  async function backendRefundFallback(id) {
+    const txHash = prompt("Вставь tx hash из MetaMask (если уже есть):") || undefined;
+    await refundDeal(id, { tx_hash: txHash });
     await loadDeals();
   }
 
   return (
-    <div>
+    <div style={{ padding: 24 }}>
       <h1>SafeDeal Escrow</h1>
+
       {error && <p style={{ color: "crimson" }}>{error}</p>}
-      <form onSubmit={onCreate} style={{ display: "grid", gap: 8, maxWidth: 520 }}>
+
+      {!contractReady && (
+        <p style={{ color: "crimson" }}>
+          Не найден ABI контракта или адрес. Нужны: <code>frontend/src/contracts/SafeDealEscrow.json</code> и <code>VITE_ESCROW_ADDRESS</code>.
+        </p>
+      )}
+
+      <form onSubmit={onCreate} style={{ display: "grid", gap: 8, maxWidth: 520, marginTop: 16 }}>
         <input
           placeholder="seller_id"
           value={form.seller_id}
@@ -89,22 +316,58 @@ export default function Deals() {
           onChange={(e) => setForm({ ...form, deadline: e.target.value })}
           required
         />
-        <button type="submit">Create Deal</button>
+        <button type="submit" disabled={busyId === "create"}>
+          {busyId === "create" ? "Creating..." : "Create Deal"}
+        </button>
       </form>
 
       <h3 style={{ marginTop: 24 }}>Мои сделки</h3>
       <ul style={{ listStyle: "none", padding: 0 }}>
         {deals.map((d) => (
-          <li key={d.id} style={{ background: "#fff", border: "1px solid #ddd", padding: 12, marginBottom: 10 }}>
+          <li
+            key={d.id}
+            style={{
+              background: "#fff",
+              border: "1px solid #ddd",
+              padding: 12,
+              marginBottom: 10,
+              borderRadius: 8,
+            }}
+          >
             <div>
-              #{d.id} {d.title} - {d.amount} {d.currency}
+              <strong>#{d.id}</strong> {d.title} - {d.amount} {d.currency}
             </div>
             <div>status: {d.status}</div>
             <div>buyer: {d.buyer_id}, seller: {d.seller_id}</div>
-            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-              <button onClick={() => withTxAction(fundDeal, d.id)}>Funded</button>
-              <button onClick={() => withTxAction(releaseDeal, d.id)}>Release</button>
-              <button onClick={() => withTxAction(refundDeal, d.id)}>Refund</button>
+            <div>contract_address: {d.contract_address || "-"}</div>
+            <div>contract_deal_id: {d.contract_deal_id || "-"}</div>
+            <div>tx_hash: {d.tx_hash || "-"}</div>
+
+            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              <button
+                onClick={() => fundOnChain(d)}
+                disabled={busyId === `fund-${d.id}`}
+              >
+                {busyId === `fund-${d.id}` ? "Funding..." : "Fund on-chain"}
+              </button>
+
+              <button
+                onClick={() => releaseOnChain(d)}
+                disabled={busyId === `release-${d.id}`}
+              >
+                {busyId === `release-${d.id}` ? "Releasing..." : "Release on-chain"}
+              </button>
+
+              <button
+                onClick={() => refundOnChain(d)}
+                disabled={busyId === `refund-${d.id}`}
+              >
+                {busyId === `refund-${d.id}` ? "Refunding..." : "Refund on-chain"}
+              </button>
+
+              <button onClick={() => backendFundFallback(d.id)}>Backend fund fallback</button>
+              <button onClick={() => backendReleaseFallback(d.id)}>Backend release fallback</button>
+              <button onClick={() => backendRefundFallback(d.id)}>Backend refund fallback</button>
             </div>
           </li>
         ))}

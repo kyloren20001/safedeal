@@ -11,6 +11,6 @@ class Wallet(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     address = Column(String(42), nullable=False, index=True)
-    chain_id = Column(Integer, nullable=False, default=11155111)
+    chain_id = Column(Integer, nullable=False, default=31337)
     verified_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

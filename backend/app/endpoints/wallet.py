@@ -1,3 +1,4 @@
+#app/wallet.py
 import secrets
 from datetime import datetime, timezone
 
@@ -16,10 +17,33 @@ except Exception:  # pragma: no cover
     Account = None
     encode_defunct = None
 
-
-router = APIRouter(prefix="/wallet", tags=["wallet"])
 _challenge_store: dict[int, str] = {}
 
+router = APIRouter(prefix="/wallet", tags=["wallet"])
+
+
+@router.get("/{user_id}/primary")
+async def get_primary_wallet_address(
+    user_id: int,
+    user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    q = (
+        select(Wallet)
+        .where(Wallet.user_id == user_id)
+        .order_by(Wallet.verified_at.desc().nullslast(), Wallet.id.desc())
+    )
+    wallet = (await db.execute(q)).scalars().first()
+
+    if not wallet:
+        raise HTTPException(status_code=404, detail="wallet_not_found")
+
+    return {
+        "user_id": user_id,
+        "address": wallet.address,
+        "chain_id": wallet.chain_id,
+        "verified_at": wallet.verified_at.isoformat() if wallet.verified_at else None,
+    }
 
 class WalletChallengeIn(BaseModel):
     address: str = Field(..., min_length=42, max_length=42)
@@ -28,8 +52,7 @@ class WalletChallengeIn(BaseModel):
 class WalletVerifyIn(BaseModel):
     address: str = Field(..., min_length=42, max_length=42)
     signature: str = Field(..., min_length=10)
-    chain_id: int = 11155111
-
+    chain_id: int = 31337
 
 @router.post("/challenge")
 async def create_wallet_challenge(payload: WalletChallengeIn, user=Depends(get_current_user)):

@@ -48,8 +48,8 @@ class Settings(BaseSettings):
     GITHUB_CLIENT_SECRET: str
     GITHUB_OAUTH_CALLBACK: str
     GITHUB_OAUTH_SCOPE: str
-    CHAIN_RPC_URL: str = "http://127.0.0.1:8545"
-    CHAIN_ID: int = 11155111
+    CHAIN_RPC_URL: str = "http://localhost:8545"
+    CHAIN_ID: int = 31337
     ESCROW_CONTRACT_ADDRESS: str = ""
     REGISTRATION_FIELDS: Dict[str, Any] = {
         "email": (LoginStr, True, ...),
@@ -91,7 +91,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
     env_file=os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "..", ".env")
-        )
+        ),
+    extra="ignore",
     )     
 
 

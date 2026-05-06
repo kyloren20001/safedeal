@@ -1,0 +1,49 @@
+{
+  "_format": "hh3-sol-build-info-1",
+  "id": "solc-0_8_24-5f2383902810bf09b07fbc311ef5d8c1b1939d78",
+  "solcVersion": "0.8.24",
+  "solcLongVersion": "0.8.24+commit.e11b9ed9",
+  "compilerType": "solc",
+  "toolVersions": {
+    "hardhat": "3.4.4"
+  },
+  "userSourceNameMap": {
+    "contracts/SafeDealEscrow.sol": "project/contracts/SafeDealEscrow.sol"
+  },
+  "input": {
+    "language": "Solidity",
+    "settings": {
+      "evmVersion": "shanghai",
+      "optimizer": {
+        "enabled": true,
+        "runs": 200
+      },
+      "outputSelection": {
+        "*": {
+          "": [
+            "ast"
+          ],
+          "*": [
+            "abi",
+            "evm.bytecode.linkReferences",
+            "evm.bytecode.object",
+            "evm.bytecode.opcodes",
+            "evm.bytecode.sourceMap",
+            "evm.deployedBytecode.immutableReferences",
+            "evm.deployedBytecode.linkReferences",
+            "evm.deployedBytecode.object",
+            "evm.deployedBytecode.opcodes",
+            "evm.deployedBytecode.sourceMap",
+            "evm.methodIdentifiers"
+          ]
+        }
+      },
+      "remappings": []
+    },
+    "sources": {
+      "project/contracts/SafeDealEscrow.sol": {
+        "content": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.24;\n\ncontract SafeDealEscrow {\n    enum DealStatus {\n        Created,\n        Funded,\n        Completed,\n        Refunded\n    }\n\n    struct Deal {\n        address buyer;\n        address seller;\n        uint256 amountWei;\n        uint256 deadline;\n        DealStatus status;\n    }\n\n    uint256 public nextDealId;\n    mapping(uint256 => Deal) public deals;\n\n    event DealCreated(uint256 indexed dealId, address indexed buyer, address indexed seller, uint256 amountWei, uint256 deadline);\n    event DealFunded(uint256 indexed dealId, uint256 amountWei);\n    event DealReleased(uint256 indexed dealId, address indexed seller, uint256 amountWei);\n    event DealRefunded(uint256 indexed dealId, address indexed buyer, uint256 amountWei);\n\n    modifier onlyBuyer(uint256 dealId) {\n        require(msg.sender == deals[dealId].buyer, \"only_buyer\");\n        _;\n    }\n\n    function createDeal(address seller, uint256 amountWei, uint256 deadline) external returns (uint256 dealId) {\n        require(seller != address(0), \"bad_seller\");\n        require(seller != msg.sender, \"buyer_eq_seller\");\n        require(amountWei > 0, \"bad_amount\");\n        require(deadline > block.timestamp, \"bad_deadline\");\n\n        dealId = ++nextDealId;\n        deals[dealId] = Deal({\n            buyer: msg.sender,\n            seller: seller,\n            amountWei: amountWei,\n            deadline: deadline,\n            status: DealStatus.Created\n        });\n\n        emit DealCreated(dealId, msg.sender, seller, amountWei, deadline);\n    }\n\n    function fundDeal(uint256 dealId) external payable onlyBuyer(dealId) {\n        Deal storage d = deals[dealId];\n        require(d.status == DealStatus.Created, \"bad_status\");\n        require(msg.value == d.amountWei, \"bad_value\");\n        d.status = DealStatus.Funded;\n        emit DealFunded(dealId, msg.value);\n    }\n\n    function releaseFunds(uint256 dealId) external onlyBuyer(dealId) {\n        Deal storage d = deals[dealId];\n        require(d.status == DealStatus.Funded, \"bad_status\");\n        d.status = DealStatus.Completed;\n        (bool ok, ) = d.seller.call{value: d.amountWei}(\"\");\n        require(ok, \"transfer_failed\");\n        emit DealReleased(dealId, d.seller, d.amountWei);\n    }\n\n    function refundFunds(uint256 dealId) external onlyBuyer(dealId) {\n        Deal storage d = deals[dealId];\n        require(d.status == DealStatus.Funded, \"bad_status\");\n        require(block.timestamp >= d.deadline, \"deadline_not_reached\");\n        d.status = DealStatus.Refunded;\n        (bool ok, ) = d.buyer.call{value: d.amountWei}(\"\");\n        require(ok, \"refund_failed\");\n        emit DealRefunded(dealId, d.buyer, d.amountWei);\n    }\n}\n"
+      }
+    }
+  }
+}
