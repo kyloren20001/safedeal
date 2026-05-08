@@ -1,12 +1,9 @@
 {
   "_format": "hh3-sol-build-info-1",
-  "id": "solc-0_8_24-5f2383902810bf09b07fbc311ef5d8c1b1939d78",
+  "id": "solc-0_8_24-7297dd88cf7e364d592669894bd959581fcc542a",
   "solcVersion": "0.8.24",
   "solcLongVersion": "0.8.24+commit.e11b9ed9",
   "compilerType": "solc",
-  "toolVersions": {
-    "hardhat": "3.4.4"
-  },
   "userSourceNameMap": {
     "contracts/SafeDealEscrow.sol": "project/contracts/SafeDealEscrow.sol"
   },
@@ -14,10 +11,6 @@
     "language": "Solidity",
     "settings": {
       "evmVersion": "shanghai",
-      "optimizer": {
-        "enabled": true,
-        "runs": 200
-      },
       "outputSelection": {
         "*": {
           "": [

@@ -184,17 +184,16 @@ async def sync_onchain(
     deal = (await db.execute(select(Deal).where(Deal.id == deal_id))).scalars().first()
     if not deal:
         raise HTTPException(status_code=404, detail="deal_not_found")
-    # Allow both buyer and seller to sync (for flexibility)
     if user.id not in (deal.buyer_id, deal.seller_id):
         raise HTTPException(status_code=403, detail="forbidden")
 
-    if payload.contract_address:
-        deal.contract_address = payload.contract_address
-    if payload.contract_deal_id:
-        deal.contract_deal_id = payload.contract_deal_id
-    if payload.tx_hash:
+    if payload.contract_address is not None and payload.contract_address.strip():
+        deal.contract_address = payload.contract_address.strip()
+    if payload.contract_deal_id is not None:
+        deal.contract_deal_id = str(payload.contract_deal_id)
+    if payload.tx_hash is not None:
         deal.tx_hash = payload.tx_hash
-    if payload.status:
+    if payload.status is not None:
         deal.status = payload.status
 
     await _append_event(db, deal.id, "DealSyncedOnchain", payload.tx_hash, payload.model_dump())
