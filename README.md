@@ -49,7 +49,17 @@ SafeDeal — учебный fullstack-проект с фокусом на blockc
 2) Важно для запуска в Docker:
 - `DB_HOST=db`
 - `REDIS_HOST=redis`
+2.5) Билд и Деплой сети блокчейна :
 
+```bash
+cd contracts/ && nvm use 22 && npm ci && npx hardhat compile && node scripts/copy-abi.cjs
+```
+
+```bash
+npm ci && npx hardhat ignition deploy ./ignition/modules/SafeDealEscrow.js --network localhost
+```
+он выдаст адрес escrow, его стоит записать в .env:ESCROW_CONTRACT_ADDRESS 
+и в .env:VITE_ESCROW_CONTRACT_ADDRESS
 3) Запуск:
 
 ```bash

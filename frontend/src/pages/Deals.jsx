@@ -1,3 +1,4 @@
+//frontend\src\pages\Deals.jsx
 import React, { useEffect, useMemo, useState } from "react";
 import { ethers } from "ethers";
 import api from "../api/api";
