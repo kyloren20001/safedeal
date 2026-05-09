@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { register } from '../api/auth'
+import { getApiErrorMessage } from '../api/errors'
 
 export default function Register() {
   const [email, setEmail] = useState('')
@@ -42,7 +43,7 @@ export default function Register() {
       nav('/login')
     } catch (err) {
       console.error(err)
-      setError(err.response?.data?.detail || err.message || 'Ошибка при регистрации')
+      setError(getApiErrorMessage(err, 'Ошибка при регистрации'))
     } finally {
       setLoading(false)
     }

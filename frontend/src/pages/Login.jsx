@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { login, whoami } from '../api/auth'
+import { getApiErrorMessage } from '../api/errors'
 
 export default function Login({ setUser }) {
   const [email, setEmail] = useState('')
@@ -18,7 +19,7 @@ export default function Login({ setUser }) {
       nav('/')
     } catch (err) {
       console.error(err)
-      setError(err.response?.data?.detail || err.message || 'Ошибка при логине')
+      setError(getApiErrorMessage(err, 'Ошибка при логине'))
     }
   }
 
