@@ -6,6 +6,7 @@ import { createDeal, listDeals, refundDeal, releaseDeal, fundDeal } from "../api
 import { getApiErrorMessage } from "../api/errors";
 import { DEFAULT_CHAIN_ID, ensureBrowserWalletNetwork } from "../web3/network";
 import { getStoredDevWallet } from "../web3/devWallet";
+import { getEthBalance } from "../web3/balance";
 import escrowAbi from "../contracts/SafeDealEscrow.json";
 
 const ESCROW_ADDRESS = import.meta.env.VITE_ESCROW_CONTRACT_ADDRESS || "";
@@ -14,6 +15,7 @@ export default function Deals() {
   const [deals, setDeals] = useState([]);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState(null);
+  const [activeWallet, setActiveWallet] = useState(null);
   const [form, setForm] = useState({
     seller_id: "",
     title: "",
@@ -39,7 +41,41 @@ export default function Deals() {
 
   useEffect(() => {
     loadDeals();
+    loadActiveWallet();
   }, []);
+
+  async function loadActiveWallet() {
+    const devWallet = getStoredDevWallet();
+    if (!devWallet) {
+      setActiveWallet(null);
+      return;
+    }
+
+    try {
+      setActiveWallet({
+        address: devWallet.address,
+        balance: `${await getEthBalance(devWallet.address)} ETH`,
+      });
+    } catch {
+      setActiveWallet({
+        address: devWallet.address,
+        balance: "баланс недоступен",
+      });
+    }
+  }
+
+  function shortAddress(value) {
+    if (!value) return "-";
+    return `${value.slice(0, 6)}...${value.slice(-4)}`;
+  }
+
+  function getStatusClass(status) {
+    if (status === "funded") return "status-funded";
+    if (status === "completed") return "status-completed";
+    if (status === "refunded") return "status-refunded";
+    if (status === "created_onchain") return "status-created";
+    return "status-pending";
+  }
 
   async function getTransactionSigner() {
     const devWallet = getStoredDevWallet();
@@ -335,114 +371,199 @@ export default function Deals() {
   }
 
   return (
-    <div style={{ padding: 24 }}>
-      <h1>SafeDeal Escrow</h1>
+    <div className="page-stack">
+      <section className="page-header">
+        <div>
+          <p className="eyebrow">SafeDeal escrow</p>
+          <h1>Сделки</h1>
+          <p className="muted">Создание, фондирование и завершение escrow-сделок в локальном контракте.</p>
+        </div>
+        <div className="header-actions">
+          <button className="secondary-button" type="button" onClick={loadDeals}>
+            Обновить сделки
+          </button>
+          <button className="secondary-button" type="button" onClick={loadActiveWallet}>
+            Обновить баланс
+          </button>
+        </div>
+      </section>
 
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      <section className="stats-grid">
+        <div className="stat-card">
+          <span className="label">Всего сделок</span>
+          <strong>{deals.length}</strong>
+        </div>
+        <div className="stat-card">
+          <span className="label">Активные</span>
+          <strong>{deals.filter((deal) => ["created_onchain", "funded"].includes(deal.status)).length}</strong>
+        </div>
+        <div className="stat-card">
+          <span className="label">Контракт</span>
+          <code>{shortAddress(ESCROW_ADDRESS)}</code>
+        </div>
+        <div className="stat-card">
+          <span className="label">Текущий dev wallet</span>
+          <code>{activeWallet ? shortAddress(activeWallet.address) : "не выбран"}</code>
+          {activeWallet && <strong>{activeWallet.balance}</strong>}
+        </div>
+      </section>
+
+      {error && <div className="alert alert-error">{error}</div>}
 
       {!contractReady && (
-        <p style={{ color: "crimson" }}>
+        <div className="alert alert-error">
           Не найден ABI контракта или адрес. Нужны: <code>frontend/src/contracts/SafeDealEscrow.json</code> и <code>VITE_ESCROW_CONTRACT_ADDRESS</code>.
-        </p>
+        </div>
       )}
 
-      <form onSubmit={onCreate} style={{ display: "grid", gap: 8, maxWidth: 520, marginTop: 16 }}>
-        <input
-          placeholder="seller_id"
-          value={form.seller_id}
-          onChange={(e) => setForm({ ...form, seller_id: e.target.value })}
-          required
-        />
-        <input
-          placeholder="title"
-          value={form.title}
-          onChange={(e) => setForm({ ...form, title: e.target.value })}
-          required
-        />
-        <textarea
-          placeholder="description"
-          value={form.description}
-          onChange={(e) => setForm({ ...form, description: e.target.value })}
-          required
-        />
-        <input
-          placeholder="amount ETH"
-          value={form.amount}
-          onChange={(e) => setForm({ ...form, amount: e.target.value })}
-          required
-        />
-        <input
-          type="datetime-local"
-          value={form.deadline}
-          onChange={(e) => setForm({ ...form, deadline: e.target.value })}
-          required
-        />
-        <button type="submit" disabled={busyId === "create"}>
-          {busyId === "create" ? "Creating..." : "Create Deal"}
-        </button>
-      </form>
+      <section className="panel">
+        <div className="section-title">
+          <h2>Новая сделка</h2>
+          <span className="badge">on-chain first</span>
+        </div>
+        <form onSubmit={onCreate} className="deal-form">
+          <label>
+            <span>Seller ID</span>
+            <input
+              className="input"
+              placeholder="например 2"
+              value={form.seller_id}
+              onChange={(e) => setForm({ ...form, seller_id: e.target.value })}
+              required
+            />
+          </label>
+          <label>
+            <span>Название</span>
+            <input
+              className="input"
+              placeholder="Дизайн лендинга"
+              value={form.title}
+              onChange={(e) => setForm({ ...form, title: e.target.value })}
+              required
+            />
+          </label>
+          <label className="wide-field">
+            <span>Описание</span>
+            <textarea
+              className="input"
+              placeholder="Кратко опиши условия сделки"
+              value={form.description}
+              onChange={(e) => setForm({ ...form, description: e.target.value })}
+              required
+            />
+          </label>
+          <label>
+            <span>Сумма ETH</span>
+            <input
+              className="input"
+              placeholder="0.1"
+              value={form.amount}
+              onChange={(e) => setForm({ ...form, amount: e.target.value })}
+              required
+            />
+          </label>
+          <label>
+            <span>Deadline</span>
+            <input
+              className="input"
+              type="datetime-local"
+              value={form.deadline}
+              onChange={(e) => setForm({ ...form, deadline: e.target.value })}
+              required
+            />
+          </label>
+          <button className="primary-button" type="submit" disabled={busyId === "create"}>
+            {busyId === "create" ? "Создание..." : "Создать сделку"}
+          </button>
+        </form>
+      </section>
 
-      <h3 style={{ marginTop: 24 }}>Мои сделки</h3>
-      <ul style={{ listStyle: "none", padding: 0 }}>
-        {deals.map((d) => (
-          <li
-            key={d.id}
-            style={{
-              background: "#fff",
-              border: "1px solid #ddd",
-              padding: 12,
-              marginBottom: 10,
-              borderRadius: 8,
-            }}
-          >
-            <div>
-              <strong>#{d.id}</strong> {d.title} - {d.amount} {d.currency}
-            </div>
-            <div>status: {d.status}</div>
-            <div>buyer: {d.buyer_id}, seller: {d.seller_id}</div>
-            <div>contract_address: {d.contract_address || "-"}</div>
-            <div>contract_deal_id: {d.contract_deal_id || "-"}</div>
-            <div>tx_hash: {d.tx_hash || "-"}</div>
+      <section className="panel">
+        <div className="section-title">
+          <h2>Мои сделки</h2>
+          <span className="badge">{deals.length}</span>
+        </div>
+        {deals.length === 0 ? (
+          <div className="empty-state">Сделок пока нет</div>
+        ) : (
+          <div className="deal-list">
+            {deals.map((deal) => (
+              <article className="deal-card" key={deal.id}>
+                <div className="deal-card-header">
+                  <div>
+                    <span className="label">Deal #{deal.id}</span>
+                    <h3>{deal.title}</h3>
+                  </div>
+                  <span className={`status-pill ${getStatusClass(deal.status)}`}>{deal.status}</span>
+                </div>
+                <p className="muted">{deal.description}</p>
+                <div className="deal-meta-grid">
+                  <div>
+                    <span className="label">Сумма</span>
+                    <strong>{deal.amount} {deal.currency}</strong>
+                  </div>
+                  <div>
+                    <span className="label">Участники</span>
+                    <strong>buyer {deal.buyer_id} / seller {deal.seller_id}</strong>
+                  </div>
+                  <div>
+                    <span className="label">Contract</span>
+                    <code>{shortAddress(deal.contract_address)}</code>
+                  </div>
+                  <div>
+                    <span className="label">Contract deal id</span>
+                    <strong>{deal.contract_deal_id || "-"}</strong>
+                  </div>
+                  <div className="wide-field">
+                    <span className="label">Tx hash</span>
+                    <code>{deal.tx_hash || "-"}</code>
+                  </div>
+                </div>
 
-            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-              {(!d.contract_address || !d.contract_deal_id) && (
+                <div className="button-row">
+              {(!deal.contract_address || !deal.contract_deal_id) && (
                 <button
-                  onClick={() => createOnChainForExistingDeal(d)}
-                  disabled={busyId === `sync-${d.id}`}
-                  style={{ background: "#ffa500" }}
+                  className="warning-button"
+                  onClick={() => createOnChainForExistingDeal(deal)}
+                  disabled={busyId === `sync-${deal.id}`}
                 >
-                  {busyId === `sync-${d.id}` ? "Creating..." : "Create on-chain"}
+                  {busyId === `sync-${deal.id}` ? "Creating..." : "Create on-chain"}
                 </button>
               )}
 
               <button
-                onClick={() => fundOnChain(d)}
-                disabled={busyId === `fund-${d.id}` || !d.contract_address}
+                className="primary-button"
+                onClick={() => fundOnChain(deal)}
+                disabled={busyId === `fund-${deal.id}` || !deal.contract_address}
               >
-                {busyId === `fund-${d.id}` ? "Funding..." : "Fund on-chain"}
+                {busyId === `fund-${deal.id}` ? "Funding..." : "Fund on-chain"}
               </button>
 
               <button
-                onClick={() => releaseOnChain(d)}
-                disabled={busyId === `release-${d.id}` || !d.contract_address}
+                className="secondary-button"
+                onClick={() => releaseOnChain(deal)}
+                disabled={busyId === `release-${deal.id}` || !deal.contract_address}
               >
-                {busyId === `release-${d.id}` ? "Releasing..." : "Release on-chain"}
+                {busyId === `release-${deal.id}` ? "Releasing..." : "Release on-chain"}
               </button>
 
               <button
-                onClick={() => refundOnChain(d)}
-                disabled={busyId === `refund-${d.id}` || !d.contract_address}
+                className="secondary-button"
+                onClick={() => refundOnChain(deal)}
+                disabled={busyId === `refund-${deal.id}` || !deal.contract_address}
               >
-                {busyId === `refund-${d.id}` ? "Refunding..." : "Refund on-chain"}
+                {busyId === `refund-${deal.id}` ? "Refunding..." : "Refund on-chain"}
               </button>
 
-              <button onClick={() => backendFundFallback(d.id)}>Backend fund fallback</button>
-              <button onClick={() => backendReleaseFallback(d.id)}>Backend release fallback</button>
-              <button onClick={() => backendRefundFallback(d.id)}>Backend refund fallback</button>
-            </div>
-          </li>
-        ))}
-      </ul>
+                  <button className="ghost-button" onClick={() => backendFundFallback(deal.id)}>Backend fund</button>
+                  <button className="ghost-button" onClick={() => backendReleaseFallback(deal.id)}>Backend release</button>
+                  <button className="ghost-button" onClick={() => backendRefundFallback(deal.id)}>Backend refund</button>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
