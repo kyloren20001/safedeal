@@ -1,116 +1,164 @@
 # SafeDeal
 
-SafeDeal — учебный fullstack-проект с фокусом на blockchain escrow-сделки.  
-Платформа объединяет off-chain API (FastAPI + PostgreSQL + Redis) и on-chain логику (смарт-контракт `SafeDealEscrow.sol`) для безопасного проведения сделок между покупателем и продавцом.
+SafeDeal — учебный fullstack-проект для escrow-сделок на блокчейне. Проект объединяет off-chain API на FastAPI/PostgreSQL/Redis и on-chain escrow-логику в смарт-контракте `SafeDealEscrow.sol`.
 
-## Что уже реализовано
+## Текущий статус
 
-- Регистрация и аутентификация пользователей (JWT, cookie, Redis-сессии).
-- Привязка кошелька через challenge/подпись (`/wallet/challenge`, `/wallet/verify`).
-- Работа со сделками escrow через API (`/deals`): создание, фондирование, release, refund.
-- Хранение событий по сделкам и базовая on-chain интеграция.
-- Миграции базы через Alembic.
-- Frontend на React + Vite с отдельными страницами `Wallet` и `SafeDeal`.
+- Регистрация и логин пользователей через JWT cookies и Redis-сессии.
+- Привязка кошелька через challenge/signature.
+- Dev wallet без MetaMask для локальной Hardhat-сети.
+- Создание escrow-сделок через фронт: сначала on-chain transaction, затем запись в backend.
+- Отображение ETH-баланса кошельков на фронте.
+- Docker Compose поднимает backend, frontend, PostgreSQL, Redis, Hardhat node и деплой контракта.
 
 ## Архитектура
 
 ### Backend (`backend/`)
 
-- `app/endpoints/auth.py` — логин, refresh, logout.
-- `app/endpoints/register.py` — регистрация пользователя.
-- `app/endpoints/wallet.py` — challenge/verify и список кошельков пользователя.
-- `app/endpoints/deals.py` — CRUD/действия по escrow-сделкам.
-- `app/onchain_listener.py` — подписка/обработка on-chain событий.
-- `app/models/*` — SQLAlchemy-модели (`users`, `wallets`, `deals`, `deal_events`, ...).
-- `alembic/` + `alembic.ini` — миграции схемы.
-
-### Smart contract (`contracts/`)
-
-- `SafeDealEscrow.sol` — контракт escrow-логики для жизненного цикла сделки.
+- `app/endpoints/auth.py` — login, refresh, logout.
+- `app/endpoints/register.py` — регистрация.
+- `app/endpoints/wallet.py` — wallet challenge/verify, список кошельков, primary wallet продавца.
+- `app/endpoints/deals.py` — создание и синхронизация escrow-сделок, fund/release/refund.
+- `app/models/*` — SQLAlchemy-модели `users`, `wallets`, `deals`, `deal_events`.
+- `alembic/` — миграции БД.
 
 ### Frontend (`frontend/`)
 
-- `src/pages/Wallet.jsx` — привязка кошелька MetaMask.
-- `src/pages/Deals.jsx` — работа с SafeDeal-сделками.
-- `src/api/*` — клиентские API-модули.
+- `src/pages/Wallet.jsx` — MetaMask/dev wallet, привязка адреса, ETH-балансы.
+- `src/pages/Deals.jsx` — создание и управление SafeDeal-сделками.
+- `src/web3/*` — helpers для Hardhat RPC, dev wallet и балансов.
+- `src/api/*` — HTTP-клиент к backend.
 
-### Инфраструктура
+### Contracts (`contracts/`)
 
-- `docker-compose.yml` поднимает:
-  - `safedeal_postgres`
-  - `safedeal_redis`
-  - `safedeal_backend`
-  - `safedeal_frontend`
-  - `safedeal_chain`
-  - `safedeal_contracts_init`
+- `contracts/SafeDealEscrow.sol` — escrow-контракт.
+- `scripts/copy-abi.cjs` — копирует ABI во frontend.
+- `ignition/modules/SafeDealEscrow.js` — модуль деплоя Hardhat Ignition.
 
-## Как устроен escrow-контракт
+## Escrow-модель
 
-В проекте используется один deployed contract address для всего `SafeDealEscrow`.
-Новая сделка не получает новый адрес контракта: контракт хранит много сделок внутри `mapping(uint256 => Deal) public deals`.
+В проекте используется один deployed contract address для всего `SafeDealEscrow`. Новая сделка не получает новый адрес контракта: контракт хранит много сделок внутри `mapping(uint256 => Deal) public deals`.
 
-- `ESCROW_CONTRACT_ADDRESS` / `VITE_ESCROW_CONTRACT_ADDRESS` — общий адрес контракта.
+- `ESCROW_CONTRACT_ADDRESS` / `VITE_ESCROW_CONTRACT_ADDRESS` — общий адрес escrow-контракта.
 - `contract_deal_id` — id конкретной сделки внутри смарт-контракта.
-- `deals.id` в PostgreSQL — локальный id записи в backend.
+- `deals.id` в PostgreSQL — локальный id сделки в backend.
 
-## Быстрый старт (Docker)
+## Быстрый старт через Docker
 
-### Предварительные требования
+### Требования
 
-- Должен быть запущен Docker Engine (например, через Docker Desktop).
-- Должна быть доступна команда `docker compose` (Compose v2). Проверь:
-  - `docker compose version`
+- Docker Engine должен быть запущен. На macOS удобнее всего Docker Desktop.
+- Должна работать команда:
 
-1. Создай `.env` в корне проекта на основе `.env.example` (или `backend/.env.example`, это заглушка-ссылка на корневой файл).
-
-2. Важно для запуска в Docker:
-- `DB_HOST=db`
-- `REDIS_HOST=redis`
-
-3. Контракт/сеть:
-- При запуске через Docker (`docker compose up --build`) контейнеры `chain` и `contracts-init` поднимаются автоматически.
-- Для работы фронта через MetaMask сеть доступна на хосте `http://localhost:8545` (порт проброшен из контейнера).
-
-Вариант A — полностью локально (без Docker для блокчейна, если хочется руками):
-1. В одном терминале подними Hardhat node (он слушает `http://localhost:8545`):
 ```bash
-cd contracts/ && nvm use 22 && npm ci && npx hardhat node
-```
-2. Во втором терминале скомпилируй контракт и скопируй ABI:
-```bash
-cd contracts/ && nvm use 22 && npx hardhat compile && node scripts/copy-abi.cjs
-```
-3. Задеплой контракт (он подключается к `localhost:8545`, поэтому node должен быть запущен):
-```bash
-cd contracts/ && nvm use 22 && npx hardhat ignition deploy ./ignition/modules/SafeDealEscrow.js --network localhost
+docker compose version
 ```
 
-Деплой выдаст адрес escrow — запиши в `.env`:
-- `ESCROW_CONTRACT_ADDRESS=...` (используется фронтом в Docker)
-- `VITE_ESCROW_CONTRACT_ADDRESS=...` (если запускаешь фронт вне Docker)
+### Запуск
 
-4. Запуск:
+1. Создай `.env` в корне проекта на основе `.env.example`.
+
+2. Для Docker должны быть такие host-значения:
+
+```env
+DB_HOST=db
+REDIS_HOST=redis
+CHAIN_RPC_URL=http://chain:8545
+VITE_CHAIN_RPC_URL=http://127.0.0.1:8545
+```
+
+3. Запусти проект из корня репозитория, где лежит `docker-compose.yml`:
 
 ```bash
 docker compose up --build
 ```
 
-Если у тебя Docker Compose v1, команда будет такой:
+Compose поднимет:
+
+- `safedeal_postgres`
+- `safedeal_redis`
+- `safedeal_chain`
+- `safedeal_contracts_init`
+- `safedeal_backend`
+- `safedeal_frontend`
+
+`contracts-init` компилирует контракт, копирует ABI и деплоит `SafeDealEscrow` в локальную Hardhat-сеть.
+
+## URL после запуска
+
+- Frontend: `http://localhost:5173`
+- Backend docs: `http://localhost:8000/docs`
+- Hardhat RPC для браузера/dev wallet: `http://127.0.0.1:8545`
+
+## Локальная проверка без MetaMask
+
+Если MetaMask не установлен, используй dev wallet на странице `/wallet`.
+
+1. Получи private keys тестовых Hardhat-аккаунтов:
+
 ```bash
-docker-compose up --build
+docker compose logs chain
 ```
 
-5. Проверка логов:
+2. Зарегистрируй seller-пользователя, войди под ним, открой `/wallet`, вставь private key одного аккаунта в блок `Dev wallet без MetaMask`, нажми `Link Dev Wallet`.
+
+3. Выйди, зарегистрируй buyer-пользователя, войди под ним, привяжи другой private key.
+
+4. На `/deals` в поле `Seller ID` укажи id seller-пользователя из шапки сайта.
+
+5. Создай сделку. После создания у сделки должны появиться:
+
+- `contract_address`
+- `contract_deal_id`
+- `tx_hash`
+
+6. Для перевода денег в escrow нажми `Fund on-chain`. Баланс buyer уменьшится, средства окажутся на контракте.
+
+Dev private key хранится в `localStorage` браузера. Используй это только для локальной Hardhat-сети.
+
+## Проверка балансов
+
+На фронте:
+
+- `/wallet` показывает баланс привязанных кошельков и текущего dev wallet.
+- `/deals` показывает текущий dev wallet и его баланс.
+
+Через терминал:
 
 ```bash
-docker compose logs -f backend
-docker compose logs -f db
-docker compose logs -f redis
+docker compose exec chain node -e "const { ethers } = require('ethers'); const p = new ethers.JsonRpcProvider('http://127.0.0.1:8545'); p.getBalance('0xАДРЕС').then(b => console.log(ethers.formatEther(b), 'ETH'))"
 ```
 
-## Миграции Alembic (вручную)
+## Основные API-роуты
 
-Если нужно вручную настроить/применить миграции:
+### Auth
+
+- `POST /register`
+- `POST /auth/login`
+- `POST /auth/refresh`
+- `POST /auth/logout`
+
+### Wallet
+
+- `POST /wallet/challenge`
+- `POST /wallet/verify`
+- `GET /wallet/me`
+- `GET /wallet/{user_id}/primary`
+
+### Deals
+
+- `POST /deals`
+- `GET /deals`
+- `GET /deals/{deal_id}`
+- `POST /deals/{deal_id}/sync-onchain`
+- `POST /deals/{deal_id}/fund`
+- `POST /deals/{deal_id}/release`
+- `POST /deals/{deal_id}/refund`
+- `GET /deals/{deal_id}/events`
+
+## Миграции Alembic
+
+Обычно миграции применяются автоматически при старте backend-контейнера. Вручную:
 
 ```bash
 docker compose exec backend alembic -c /app/alembic.ini current
@@ -118,116 +166,53 @@ docker compose exec backend alembic -c /app/alembic.ini heads
 docker compose exec backend alembic -c /app/alembic.ini upgrade head
 ```
 
-Если БД в плохом локальном состоянии (dev-сценарий):
+Если локальная БД сломана и данные не нужны:
 
 ```bash
 docker compose down -v
 docker compose up --build
 ```
 
-## Основные API-роуты
+## Полезные команды
 
-### Auth
-- `POST /register`
-- `POST /auth/login`
-- `POST /auth/refresh`
-- `POST /auth/logout`
+Перезапустить только frontend:
 
-### Wallet
-- `POST /wallet/challenge`
-- `POST /wallet/verify`
-- `GET /wallet/me`
+```bash
+docker compose restart frontend
+```
 
-### SafeDeal
-- `POST /deals`
-- `GET /deals`
-- `GET /deals/{deal_id}`
-- `POST /deals/{deal_id}/fund`
-- `POST /deals/{deal_id}/release`
-- `POST /deals/{deal_id}/refund`
-- `GET /deals/{deal_id}/events`
+Посмотреть логи backend:
 
-## Blockchain-фокус проекта
+```bash
+docker compose logs -f backend
+```
 
-SafeDeal проектируется как мост между:
+Посмотреть логи Hardhat node:
 
-- **Off-chain слоем** (учет пользователей, авторизация, бизнес-процессы, хранение истории в PostgreSQL),
-- **On-chain слоем** (критические этапы escrow-сделки и проверяемость статуса через смарт-контракт).
+```bash
+docker compose logs -f chain
+```
 
-Это позволяет:
+Остановить проект:
 
-- уменьшить доверие к централизованному серверу,
-- сохранить UX веб-приложения,
-- добавлять аудитируемые события сделок на уровне блокчейна.
+```bash
+docker compose down
+```
 
-## Что проверить после запуска
+Остановить проект и удалить volumes БД/Redis:
 
-1) Регистрация нового пользователя.
-2) Логин и наличие cookie.
-3) Привязка MetaMask-кошелька на странице `Wallet`.
-4) Создание и изменение статуса сделки на странице `SafeDeal`.
-5) Корректное применение миграций (`alembic current`).
+```bash
+docker compose down -v
+```
 
+## Типичный сценарий проверки
 
+1. Открой `http://localhost:5173`.
+2. Зарегистрируй seller.
+3. Привяжи seller wallet на `/wallet`.
+4. Зарегистрируй buyer.
+5. Привяжи buyer wallet на `/wallet`.
+6. Создай сделку на `/deals`, указав `Seller ID`.
+7. Нажми `Fund on-chain`.
+8. Проверь изменение балансов на `/wallet`
 
-WARNING: Funds sent on live network to accounts with publicly known private keys WILL BE LOST.
-safedeal_chain     | 
-safedeal_chain     | Account #0:  0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266 (10000 ETH)
-safedeal_chain     | Private Key: 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
-safedeal_chain     | 
-safedeal_chain     | Account #1:  0x70997970c51812dc3a010c7d01b50e0d17dc79c8 (10000 ETH)
-safedeal_chain     | Private Key: 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d
-safedeal_chain     | 
-safedeal_chain     | Account #2:  0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc (10000 ETH)
-safedeal_chain     | Private Key: 0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a
-safedeal_chain     | 
-safedeal_chain     | Account #3:  0x90f79bf6eb2c4f870365e785982e1f101e93b906 (10000 ETH)
-safedeal_chain     | Private Key: 0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6
-safedeal_chain     | 
-safedeal_chain     | Account #4:  0x15d34aaf54267db7d7c367839aaf71a00a2c6a65 (10000 ETH)
-safedeal_chain     | Private Key: 0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a
-safedeal_chain     | 
-safedeal_chain     | Account #5:  0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc (10000 ETH)
-safedeal_chain     | Private Key: 0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba
-safedeal_chain     | 
-safedeal_chain     | Account #6:  0x976ea74026e726554db657fa54763abd0c3a0aa9 (10000 ETH)
-safedeal_chain     | Private Key: 0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e
-safedeal_chain     | 
-safedeal_chain     | Account #7:  0x14dc79964da2c08b23698b3d3cc7ca32193d9955 (10000 ETH)
-safedeal_chain     | Private Key: 0x4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356
-safedeal_chain     | 
-safedeal_chain     | Account #8:  0x23618e81e3f5cdf7f54c3d65f7fbc0abf5b21e8f (10000 ETH)
-safedeal_chain     | Private Key: 0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97
-safedeal_chain     | 
-safedeal_chain     | Account #9:  0xa0ee7a142d267c1f36714e4a8f75612f20a79720 (10000 ETH)
-safedeal_chain     | Private Key: 0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6
-safedeal_chain     | 
-safedeal_chain     | Account #10: 0xbcd4042de499d14e55001ccbb24a551f3b954096 (10000 ETH)
-safedeal_chain     | Private Key: 0xf214f2b2cd398c806f84e317254e0f0b801d0643303237d97a22a48e01628897
-safedeal_chain     | 
-safedeal_chain     | Account #11: 0x71be63f3384f5fb98995898a86b02fb2426c5788 (10000 ETH)
-safedeal_chain     | Private Key: 0x701b615bbdfb9de65240bc28bd21bbc0d996645a3dd57e7b12bc2bdf6f192c82
-safedeal_chain     | 
-safedeal_chain     | Account #12: 0xfabb0ac9d68b0b445fb7357272ff202c5651694a (10000 ETH)
-safedeal_chain     | Private Key: 0xa267530f49f8280200edf313ee7af6b827f2a8bce2897751d06a843f644967b1
-safedeal_chain     | 
-safedeal_chain     | Account #13: 0x1cbd3b2770909d4e10f157cabc84c7264073c9ec (10000 ETH)
-safedeal_chain     | Private Key: 0x47c99abed3324a2707c28affff1267e45918ec8c3f20b8aa892e8b065d2942dd
-safedeal_chain     | 
-safedeal_chain     | Account #14: 0xdf3e18d64bc6a983f673ab319ccae4f1a57c7097 (10000 ETH)
-safedeal_chain     | Private Key: 0xc526ee95bf44d8fc405a158bb884d9d1238d99f0612e9f33d006bb0789009aaa
-safedeal_chain     | 
-safedeal_chain     | Account #15: 0xcd3b766ccdd6ae721141f452c550ca635964ce71 (10000 ETH)
-safedeal_chain     | Private Key: 0x8166f546bab6da521a8369cab06c5d2b9e46670292d85c875ee9ec20e84ffb61
-safedeal_chain     | 
-safedeal_chain     | Account #16: 0x2546bcd3c84621e976d8185a91a922ae77ecec30 (10000 ETH)
-safedeal_chain     | Private Key: 0xea6c44ac03bff858b476bba40716402b03e41b8e97e276d1baec7c37d42484a0
-safedeal_chain     | 
-safedeal_chain     | Account #17: 0xbda5747bfd65f08deb54cb465eb87d40e51b197e (10000 ETH)
-safedeal_chain     | Private Key: 0x689af8efa8c651a91ad287602527f3af2fe9f6501a7ac4b061667b5a93e037fd
-safedeal_chain     | 
-safedeal_chain     | Account #18: 0xdd2fd4581271e230360230f9337d5c0430bf44c0 (10000 ETH)
-safedeal_chain     | Private Key: 0xde9be858da4a475276426320d5e9262ecfc3ba460bfac56360bfa6c4c28b4ee0 id = 2
-safedeal_chain     | 
-safedeal_chain     | Account #19: 0x8626f6940e2eb28930efb4cef49b2d1f2c9c1199 (10000 ETH)
-safedeal_chain     | Private Key: 0xdf57089febbacf7ba0bc227dafbffa9fc08a93fdc68e1e42411a14efcf23656e id=3
