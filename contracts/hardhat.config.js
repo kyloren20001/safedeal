@@ -11,6 +11,11 @@ export default defineConfig({
       url: "http://localhost:8545",
       chainId: 31337,
     },
+    docker: {
+      type: "http",
+      url: "http://chain:8545",
+      chainId: 31337,
+    },
    //sepolia: {
     //  type: "http",
     //  chainType: "l1",

@@ -30,7 +30,7 @@ SafeDeal — учебный fullstack-проект с фокусом на blockc
 
 ### Frontend (`frontend/`)
 
-- `src/pages/Wallet.jsx` — привязка кошелька MetaMask.
+- `src/pages/Wallet.jsx` — привязка кошелька через MetaMask или dev private key Hardhat.
 - `src/pages/Deals.jsx` — работа с SafeDeal-сделками.
 - `src/api/*` — клиентские API-модули.
 
@@ -41,32 +41,66 @@ SafeDeal — учебный fullstack-проект с фокусом на blockc
   - `safedeal_redis`
   - `safedeal_backend`
   - `safedeal_frontend`
+  - `safedeal_chain`
+  - `safedeal_contracts_init`
+
+## Как устроен escrow-контракт
+
+В проекте используется один deployed contract address для всего `SafeDealEscrow`.
+Новая сделка не получает новый адрес контракта: контракт хранит много сделок внутри `mapping(uint256 => Deal) public deals`.
+
+- `ESCROW_CONTRACT_ADDRESS` / `VITE_ESCROW_CONTRACT_ADDRESS` — общий адрес контракта.
+- `contract_deal_id` — id конкретной сделки внутри смарт-контракта.
+- `deals.id` в PostgreSQL — локальный id записи в backend.
 
 ## Быстрый старт (Docker)
 
-1) Создай `.env` в корне проекта на основе `backend/.env.example`.
+### Предварительные требования
 
-2) Важно для запуска в Docker:
+- Должен быть запущен Docker Engine (например, через Docker Desktop).
+- Должна быть доступна команда `docker compose` (Compose v2). Проверь:
+  - `docker compose version`
+
+1. Создай `.env` в корне проекта на основе `.env.example` (или `backend/.env.example`, это заглушка-ссылка на корневой файл).
+
+2. Важно для запуска в Docker:
 - `DB_HOST=db`
 - `REDIS_HOST=redis`
-2.5) Билд и Деплой сети блокчейна :
 
+3. Контракт/сеть:
+- При запуске через Docker (`docker compose up --build`) контейнеры `chain` и `contracts-init` поднимаются автоматически.
+- Для работы фронта через MetaMask сеть доступна на хосте `http://localhost:8545` (порт проброшен из контейнера).
+
+Вариант A — полностью локально (без Docker для блокчейна, если хочется руками):
+1. В одном терминале подними Hardhat node (он слушает `http://localhost:8545`):
 ```bash
-cd contracts/ && nvm use 22 && npm ci && npx hardhat compile && node scripts/copy-abi.cjs
+cd contracts/ && nvm use 22 && npm ci && npx hardhat node
+```
+2. Во втором терминале скомпилируй контракт и скопируй ABI:
+```bash
+cd contracts/ && nvm use 22 && npx hardhat compile && node scripts/copy-abi.cjs
+```
+3. Задеплой контракт (он подключается к `localhost:8545`, поэтому node должен быть запущен):
+```bash
+cd contracts/ && nvm use 22 && npx hardhat ignition deploy ./ignition/modules/SafeDealEscrow.js --network localhost
 ```
 
-```bash
-npm ci && npx hardhat ignition deploy ./ignition/modules/SafeDealEscrow.js --network localhost
-```
-он выдаст адрес escrow, его стоит записать в .env:ESCROW_CONTRACT_ADDRESS 
-и в .env:VITE_ESCROW_CONTRACT_ADDRESS
-3) Запуск:
+Деплой выдаст адрес escrow — запиши в `.env`:
+- `ESCROW_CONTRACT_ADDRESS=...` (используется фронтом в Docker)
+- `VITE_ESCROW_CONTRACT_ADDRESS=...` (если запускаешь фронт вне Docker)
+
+4. Запуск:
 
 ```bash
 docker compose up --build
 ```
 
-4) Проверка логов:
+Если у тебя Docker Compose v1, команда будет такой:
+```bash
+docker-compose up --build
+```
+
+5. Проверка логов:
 
 ```bash
 docker compose logs -f backend
@@ -113,6 +147,23 @@ docker compose up --build
 - `POST /deals/{deal_id}/refund`
 - `GET /deals/{deal_id}/events`
 
+## Локальная проверка без MetaMask
+
+Если в браузере нет MetaMask, страница `Wallet` поддерживает dev-режим для Hardhat:
+
+1. Открой логи chain-контейнера и возьми private key тестового аккаунта:
+```bash
+docker compose logs chain
+```
+
+2. Зарегистрируй seller-пользователя, войди под ним, открой `/wallet`, вставь private key в поле `Dev wallet без MetaMask`, нажми `Link Dev Wallet`.
+
+3. Выйди, зарегистрируй buyer-пользователя, войди под ним, привяжи другой private key из логов `chain`.
+
+4. На `/deals` в поле `seller_id` укажи id seller-пользователя из шапки сайта. Buyer и seller должны быть разными пользователями и разными кошельками.
+
+Dev private key хранится в `localStorage` браузера и нужен только для локальной сети Hardhat.
+
 ## Blockchain-фокус проекта
 
 SafeDeal проектируется как мост между:
@@ -128,8 +179,8 @@ SafeDeal проектируется как мост между:
 
 ## Что проверить после запуска
 
-1) Регистрация нового пользователя.
-2) Логин и наличие cookie.
-3) Привязка MetaMask-кошелька на странице `Wallet`.
-4) Создание и изменение статуса сделки на странице `SafeDeal`.
-5) Корректное применение миграций (`alembic current`).
+1. Регистрация нового пользователя.
+2. Логин и наличие cookie.
+3. Привязка MetaMask-кошелька или dev private key на странице `Wallet`.
+4. Создание и изменение статуса сделки на странице `SafeDeal`.
+5. Корректное применение миграций (`alembic current`).

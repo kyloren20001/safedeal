@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.endpoints.news import get_current_user, get_db
 from app.models.deal import Deal, DealEvent
+from app.models.user import User
 
 
 router = APIRouter(prefix="/deals", tags=["deals"])
@@ -21,6 +22,10 @@ class DealCreateIn(BaseModel):
     amount: float = Field(..., gt=0)
     deadline: datetime
     currency: str = "ETH"
+    contract_address: str | None = Field(default=None, min_length=42, max_length=42)
+    contract_deal_id: str | None = Field(default=None, max_length=128)
+    tx_hash: str | None = Field(default=None, max_length=80)
+    status: str | None = Field(default=None, max_length=32)
 
 
 class DealActionIn(BaseModel):
@@ -69,6 +74,12 @@ async def create_deal(payload: DealCreateIn, user=Depends(get_current_user), db:
     if payload.seller_id == user.id:
         raise HTTPException(status_code=400, detail="seller_must_be_another_user")
 
+    seller = (await db.execute(select(User).where(User.id == payload.seller_id))).scalars().first()
+    if not seller:
+        raise HTTPException(status_code=404, detail="seller_not_found")
+
+    status_value = payload.status or ("created_onchain" if payload.contract_deal_id else "pending_onchain")
+
     deal = Deal(
         buyer_id=user.id,
         seller_id=payload.seller_id,
@@ -77,11 +88,25 @@ async def create_deal(payload: DealCreateIn, user=Depends(get_current_user), db:
         amount=payload.amount,
         currency=payload.currency,
         deadline=payload.deadline,
-        status="pending_onchain",
+        status=status_value,
+        contract_address=payload.contract_address,
+        contract_deal_id=payload.contract_deal_id,
+        tx_hash=payload.tx_hash,
     )
     db.add(deal)
     await db.flush()
-    await _append_event(db, deal.id, "DealCreatedLocal", None, {"by": user.id})
+    await _append_event(
+        db,
+        deal.id,
+        "DealCreatedLocal",
+        payload.tx_hash,
+        {
+            "by": user.id,
+            "contract_address": payload.contract_address,
+            "contract_deal_id": payload.contract_deal_id,
+            "status": status_value,
+        },
+    )
     await db.commit()
     await db.refresh(deal)
     return _serialize_deal(deal)

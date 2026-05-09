@@ -42,7 +42,7 @@ export default function Header({ user, setUser }) {
 
           {user && (
             <>
-              <span>Привет, {user.email}</span>
+              <span>Привет, {user.email} (id {user.id})</span>
               {user.is_admin && <span style={{ color: '#c53030' }}>admin</span>}
               <button onClick={onLogout}>Выйти</button>
             </>

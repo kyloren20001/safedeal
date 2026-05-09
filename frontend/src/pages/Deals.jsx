@@ -3,10 +3,13 @@ import React, { useEffect, useMemo, useState } from "react";
 import { ethers } from "ethers";
 import api from "../api/api";
 import { createDeal, listDeals, refundDeal, releaseDeal, fundDeal } from "../api/deals";
+import { getApiErrorMessage } from "../api/errors";
+import { DEFAULT_CHAIN_ID, ensureBrowserWalletNetwork } from "../web3/network";
+import { getStoredDevWallet } from "../web3/devWallet";
 import escrowAbi from "../contracts/SafeDealEscrow.json";
 
 const ESCROW_ADDRESS = import.meta.env.VITE_ESCROW_CONTRACT_ADDRESS || "";
-const EXPECTED_CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID || 31337);
+const EXPECTED_CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID || DEFAULT_CHAIN_ID);
 export default function Deals() {
   const [deals, setDeals] = useState([]);
   const [error, setError] = useState("");
@@ -38,11 +41,24 @@ export default function Deals() {
     loadDeals();
   }, []);
 
-  async function ensureMetaMaskAndChain() {
-    if (!window.ethereum) {
-      throw new Error("MetaMask не установлен");
+  async function getTransactionSigner() {
+    const devWallet = getStoredDevWallet();
+    if (devWallet) {
+      const network = await devWallet.provider.getNetwork();
+      const chainId = Number(network.chainId);
+
+      if (EXPECTED_CHAIN_ID && chainId !== EXPECTED_CHAIN_ID) {
+        throw new Error(`Неверная сеть dev wallet. Ожидался chainId=${EXPECTED_CHAIN_ID}, сейчас ${chainId}`);
+      }
+
+      return devWallet;
     }
 
+    if (!window.ethereum) {
+      throw new Error("MetaMask не установлен. Привяжи dev wallet на странице Wallet или открой сайт в браузере с MetaMask.");
+    }
+
+    await ensureBrowserWalletNetwork(EXPECTED_CHAIN_ID);
     const provider = new ethers.BrowserProvider(window.ethereum);
     const network = await provider.getNetwork();
     const chainId = Number(network.chainId);
@@ -51,24 +67,21 @@ export default function Deals() {
       throw new Error(`Неверная сеть MetaMask. Ожидался chainId=${EXPECTED_CHAIN_ID}, сейчас ${chainId}`);
     }
 
-    const signer = await provider.getSigner();
-    const account = await signer.getAddress();
-
-    return { provider, signer, account };
+    return provider.getSigner();
   }
 
-  async function getEscrowContract() {
-    const { signer } = await ensureMetaMaskAndChain();
+  async function getEscrowContract(contractAddress = ESCROW_ADDRESS) {
+    const signer = await getTransactionSigner();
 
-    if (!ESCROW_ADDRESS) {
-      throw new Error("VITE_ESCROW_ADDRESS не задан");
+    if (!contractAddress) {
+      throw new Error("VITE_ESCROW_CONTRACT_ADDRESS не задан");
     }
 
     if (!contractReady) {
       throw new Error("ABI контракта не найден или пустой");
     }
 
-    return new ethers.Contract(ESCROW_ADDRESS, escrowAbi, signer);
+    return new ethers.Contract(contractAddress, escrowAbi, signer);
   }
 
   async function resolveSellerAddress(sellerId) {
@@ -84,9 +97,45 @@ export default function Deals() {
     return res.data;
   }
 
-  async function retrySyncDeal(deal) {
+  async function createOnChainDeal(sellerId, amountEth, deadlineDate) {
+    if (!contractReady) {
+      throw new Error("Контракт не настроен: проверь ABI и VITE_ESCROW_CONTRACT_ADDRESS");
+    }
+
+    const sellerAddress = await resolveSellerAddress(sellerId);
+    const contract = await getEscrowContract();
+    const amountWei = ethers.parseEther(String(amountEth));
+    const deadlineUnix = Math.floor(deadlineDate.getTime() / 1000);
+
+    const tx = await contract.createDeal(sellerAddress, amountWei, deadlineUnix);
+    const receipt = await tx.wait();
+
+    const iface = new ethers.Interface(escrowAbi);
+    const createdLog = receipt.logs
+      .map((log) => {
+        try {
+          return iface.parseLog(log);
+        } catch {
+          return null;
+        }
+      })
+      .find((parsed) => parsed && parsed.name === "DealCreated");
+
+    if (!createdLog) {
+      throw new Error("Не найден event DealCreated в receipt");
+    }
+
+    return {
+      contract_address: ESCROW_ADDRESS,
+      contract_deal_id: createdLog.args.dealId.toString(),
+      tx_hash: receipt.hash,
+      status: "created_onchain",
+    };
+  }
+
+  async function createOnChainForExistingDeal(deal) {
     if (deal.contract_address && deal.contract_deal_id) {
-      alert("Сделка уже синхронизирована");
+      alert("У сделки уже есть on-chain данные");
       return;
     }
 
@@ -94,23 +143,21 @@ export default function Deals() {
     try {
       setError("");
 
-      // Try to get the deal info from blockchain
-      const contract = await getEscrowContract();
-      
-      // For now, we'll just set the contract address since we know it
-      // In a real implementation, you'd query the blockchain for the deal
-      await syncDealOnchain(deal.id, {
-        contract_address: ESCROW_ADDRESS,
-        contract_deal_id: "1", // This would need to be determined
-        tx_hash: null,
-        status: "created_onchain",
-      });
+      const deadlineDate = new Date(deal.deadline);
+      if (Number.isNaN(deadlineDate.getTime()) || deadlineDate.getTime() <= Date.now()) {
+        throw new Error("Deadline сделки некорректный или уже прошел");
+      }
+
+      const onchain = await createOnChainDeal(deal.seller_id, deal.amount, deadlineDate);
+      await syncDealOnchain(deal.id, onchain);
 
       await loadDeals();
-      alert("Сделка синхронизирована");
+      alert("On-chain сделка создана и синхронизирована");
     } catch (e) {
       console.error(e);
-      alert("Не удалось синхронизировать: " + e.message);
+      const message = getApiErrorMessage(e, "Не удалось создать on-chain сделку");
+      setError(message);
+      alert(message);
     } finally {
       setBusyId(null);
     }
@@ -142,71 +189,20 @@ export default function Deals() {
         throw new Error("Deadline должен быть в будущем");
       }
 
-      // 1) создаём локальную сделку в backend
-      const localDeal = await createDeal({
+      // 1) создаём on-chain deal
+      console.log("Creating blockchain deal...");
+      const onchain = await createOnChainDeal(sellerId, amountEth, deadlineDate);
+
+      // 2) сохраняем backend-запись уже с on-chain данными
+      console.log("Saving deal in backend...");
+      await createDeal({
         seller_id: sellerId,
         title: form.title,
         description: form.description,
         amount: Number(amountEth),
         deadline: deadlineDate.toISOString(),
         currency: "ETH",
-      });
-
-      // 2) проверяем, что у продавца есть кошелек
-      const sellerWallet = wallets.find(w => w.user_id === sellerId);
-      if (!sellerWallet) {
-        throw new Error("У продавца нет привязанного кошелька");
-      }
-
-      // 3) берём адрес продавца из backend
-      const sellerAddress = await resolveSellerAddress(sellerId);
-
-      // 4) создаём on-chain deal
-
-      // 4) создаём on-chain deal
-      console.log("Creating blockchain deal...");
-      const contract = await getEscrowContract();
-      const amountWei = ethers.parseEther(amountEth);
-      const deadlineUnix = Math.floor(deadlineDate.getTime() / 1000);
-
-      console.log("Calling contract.createDeal with:", {
-        sellerAddress,
-        amountWei: amountWei.toString(),
-        deadlineUnix
-      });
-
-      const tx = await contract.createDeal(sellerAddress, amountWei, deadlineUnix);
-      console.log("Transaction sent:", tx.hash);
-
-      const receipt = await tx.wait();
-      console.log("Transaction mined:", receipt.hash);
-
-      const iface = new ethers.Interface(escrowAbi);
-      const createdLog = receipt.logs
-        .map((log) => {
-          try {
-            return iface.parseLog(log);
-          } catch {
-            return null;
-          }
-        })
-        .find((parsed) => parsed && parsed.name === "DealCreated");
-
-      if (!createdLog) {
-        console.error("DealCreated event not found in logs:", receipt.logs);
-        throw new Error("Не найден event DealCreated в receipt");
-      }
-
-      const onChainDealId = createdLog.args.dealId;
-      console.log("Parsed dealId from event:", onChainDealId.toString());
-
-      // 5) синхронизируем backend
-      console.log("Syncing with backend...");
-      await syncDealOnchain(localDeal.id, {
-        contract_address: ESCROW_ADDRESS,
-        contract_deal_id: onChainDealId.toString(),
-        tx_hash: receipt.hash,
-        status: "created_onchain",
+        ...onchain,
       });
 
       console.log("Deal creation completed successfully");
@@ -215,8 +211,9 @@ export default function Deals() {
       await loadDeals();
     } catch (e2) {
       console.error(e2);
-      setError(e2?.message || "Не удалось создать сделку");
-      alert(e2?.message || "Не удалось создать сделку");
+      const message = getApiErrorMessage(e2, "Не удалось создать сделку");
+      setError(message);
+      alert(message);
     } finally {
       setBusyId(null);
     }
@@ -231,7 +228,7 @@ export default function Deals() {
         throw new Error("У сделки нет contract_deal_id");
       }
 
-      const contract = await getEscrowContract();
+      const contract = await getEscrowContract(deal.contract_address || ESCROW_ADDRESS);
       const tx = await contract.fundDeal(BigInt(deal.contract_deal_id), {
         value: ethers.parseEther(String(deal.amount)),
       });
@@ -247,8 +244,9 @@ export default function Deals() {
       await loadDeals();
     } catch (e) {
       console.error(e);
-      setError(e?.message || "Не удалось выполнить fund");
-      alert(e?.message || "Не удалось выполнить fund");
+      const message = getApiErrorMessage(e, "Не удалось выполнить fund");
+      setError(message);
+      alert(message);
     } finally {
       setBusyId(null);
     }
@@ -263,7 +261,7 @@ export default function Deals() {
         throw new Error("У сделки нет contract_deal_id");
       }
 
-      const contract = await getEscrowContract();
+      const contract = await getEscrowContract(deal.contract_address || ESCROW_ADDRESS);
       const tx = await contract.releaseFunds(BigInt(deal.contract_deal_id));
       const receipt = await tx.wait();
 
@@ -277,8 +275,9 @@ export default function Deals() {
       await loadDeals();
     } catch (e) {
       console.error(e);
-      setError(e?.message || "Не удалось выполнить release");
-      alert(e?.message || "Не удалось выполнить release");
+      const message = getApiErrorMessage(e, "Не удалось выполнить release");
+      setError(message);
+      alert(message);
     } finally {
       setBusyId(null);
     }
@@ -293,7 +292,7 @@ export default function Deals() {
         throw new Error("У сделки нет contract_deal_id");
       }
 
-      const contract = await getEscrowContract();
+      const contract = await getEscrowContract(deal.contract_address || ESCROW_ADDRESS);
       const tx = await contract.refundFunds(BigInt(deal.contract_deal_id));
       const receipt = await tx.wait();
 
@@ -307,8 +306,9 @@ export default function Deals() {
       await loadDeals();
     } catch (e) {
       console.error(e);
-      setError(e?.message || "Не удалось выполнить refund");
-      alert(e?.message || "Не удалось выполнить refund");
+      const message = getApiErrorMessage(e, "Не удалось выполнить refund");
+      setError(message);
+      alert(message);
     } finally {
       setBusyId(null);
     }
@@ -342,7 +342,7 @@ export default function Deals() {
 
       {!contractReady && (
         <p style={{ color: "crimson" }}>
-          Не найден ABI контракта или адрес. Нужны: <code>frontend/src/contracts/SafeDealEscrow.json</code> и <code>VITE_ESCROW_ADDRESS</code>.
+          Не найден ABI контракта или адрес. Нужны: <code>frontend/src/contracts/SafeDealEscrow.json</code> и <code>VITE_ESCROW_CONTRACT_ADDRESS</code>.
         </p>
       )}
 
@@ -405,13 +405,13 @@ export default function Deals() {
             <div>tx_hash: {d.tx_hash || "-"}</div>
 
             <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-              {!d.contract_address && (
+              {(!d.contract_address || !d.contract_deal_id) && (
                 <button
-                  onClick={() => retrySyncDeal(d)}
+                  onClick={() => createOnChainForExistingDeal(d)}
                   disabled={busyId === `sync-${d.id}`}
                   style={{ background: "#ffa500" }}
                 >
-                  {busyId === `sync-${d.id}` ? "Syncing..." : "Retry Sync"}
+                  {busyId === `sync-${d.id}` ? "Creating..." : "Create on-chain"}
                 </button>
               )}
 

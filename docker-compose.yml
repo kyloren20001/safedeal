@@ -46,9 +46,14 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_URL: "redis://redis:6379/0"
+      CHAIN_RPC_URL: "http://chain:8545"
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      contracts-init:
+        condition: service_completed_successfully
     ports:
       - "8000:8000"
     volumes:
@@ -69,6 +74,7 @@ services:
       WATCHPACK_POLLING: "true"
       VITE_API_BASE: "http://localhost:8000"
       VITE_CHAIN_ID: "${VITE_CHAIN_ID}"
+      VITE_CHAIN_RPC_URL: "http://127.0.0.1:8545"
       VITE_ESCROW_CONTRACT_ADDRESS: "${ESCROW_CONTRACT_ADDRESS}"
     volumes:
       - ./frontend:/app
@@ -86,28 +92,27 @@ services:
       - "8545:8545"
     volumes:
       - ./:/workspace
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"const http=require('http');const req=http.request({host:'127.0.0.1',port:8545,method:'POST',headers:{'content-type':'application/json'}},res=>process.exit(res.statusCode===200?0:1));req.on('error',()=>process.exit(1));req.end('{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"method\\\":\\\"eth_chainId\\\",\\\"params\\\":[]}');\"",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     restart: unless-stopped
 
-  contracts-build:
+  contracts-init:
     image: node:22-alpine
-    container_name: safedeal_contracts_build
+    container_name: safedeal_contracts_init
     working_dir: /workspace/contracts
-    command: sh -lc "npm ci && npx hardhat compile && node scripts/copy-abi.cjs"
-    volumes:
-      - ./:/workspace
-    profiles: ["contracts"]
-    restart: "no"
-
-  contracts-deploy-local:
-    image: node:22-alpine
-    container_name: safedeal_contracts_deploy_local
-    working_dir: /workspace/contracts
-    command: sh -lc "npm ci && npx hardhat ignition deploy ./ignition/modules/SafeDealEscrow.js --network localhost"
+    command: sh -lc "npm ci && npx hardhat compile && node scripts/copy-abi.cjs && npx hardhat ignition deploy ./ignition/modules/SafeDealEscrow.js --network docker"
     volumes:
       - ./:/workspace
     depends_on:
-      - chain
-    profiles: ["contracts"]
+      chain:
+        condition: service_healthy
     restart: "no"
 
 volumes:
